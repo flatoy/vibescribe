@@ -35,6 +35,7 @@ final class TranscriptHistory: ObservableObject {
     @Published private(set) var last: HistoryEntry?
 
     private let fileURL: URL?
+    private static let ioQueue = DispatchQueue(label: "VibeScribe.HistoryIO", qos: .utility)
 
     init(fileURL: URL?) {
         self.fileURL = fileURL
@@ -43,6 +44,11 @@ final class TranscriptHistory: ObservableObject {
 
     static func defaultURL() -> URL {
         WhisperModelLocator.supportFolder().appendingPathComponent("History.json")
+    }
+
+    /// Waits for any pending background disk writes to finish.
+    func flush() {
+        Self.ioQueue.sync {}
     }
 
     func add(_ entry: HistoryEntry, retention: HistoryRetention) {
@@ -86,7 +92,12 @@ final class TranscriptHistory: ObservableObject {
     }
 
     private func load() {
-        guard let fileURL, let data = try? Data(contentsOf: fileURL) else { return }
+        guard let fileURL else { return }
+        // Drain any prior async write on this process before reading (keeps tests deterministic).
+        let data: Data? = Self.ioQueue.sync {
+            try? Data(contentsOf: fileURL)
+        }
+        guard let data else { return }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         entries = (try? decoder.decode([HistoryEntry].self, from: data)) ?? []
@@ -95,16 +106,19 @@ final class TranscriptHistory: ObservableObject {
 
     private func save() {
         guard let fileURL else { return }
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        do {
-            try FileManager.default.createDirectory(
-                at: fileURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            try encoder.encode(entries).write(to: fileURL, options: [.atomic, .completeFileProtection])
-        } catch {
-            // History is a convenience; a failed write must not interrupt dictation.
+        let snapshot = entries
+        Self.ioQueue.async {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            do {
+                try FileManager.default.createDirectory(
+                    at: fileURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try encoder.encode(snapshot).write(to: fileURL, options: [.atomic, .completeFileProtection])
+            } catch {
+                // History is a convenience; a failed write must not interrupt dictation.
+            }
         }
     }
 }

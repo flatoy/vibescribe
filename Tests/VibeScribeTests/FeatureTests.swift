@@ -116,6 +116,78 @@ func runHotkeyTests(_ t: TestHarness) {
         let hotkey = Hotkey(trigger: .modifierCombo, keyCode: 0, modifiers: [.option, .shift, .capsLock, .function])
         t.expectEqual(hotkey.modifiers, [.option, .shift])
     }
+
+    t.run("modifier-only listener distinguishes left and right option and recovers after a missed release") {
+        let listener = HotkeyListener(hotkey: .pushToTalkDefault)
+        var events: [(String, TimeInterval)] = []
+        listener.onKeyDown = { events.append(("down", $0)) }
+        listener.onKeyUp = { events.append(("up", $0)) }
+        listener.onOtherKeyDown = { events.append(("other", $0)) }
+
+        let rightOptFlags = NSEvent.ModifierFlags(rawValue: NSEvent.ModifierFlags.option.rawValue | 0x0040)
+        let leftOptFlags = NSEvent.ModifierFlags(rawValue: NSEvent.ModifierFlags.option.rawValue | 0x0020)
+
+        // Left Option is ignored when Right Option is configured.
+        listener.process(HotkeyEvent(kind: .flagsChanged, keyCode: UInt16(kVK_Option), modifierFlags: leftOptFlags, timestamp: 1.0))
+        t.expect(events.isEmpty)
+
+        // Right Option press uses event timestamp.
+        listener.process(HotkeyEvent(kind: .flagsChanged, keyCode: UInt16(kVK_RightOption), modifierFlags: rightOptFlags, timestamp: 2.0))
+        t.expectEqual(events.count, 1)
+        t.expectEqual(events[0].0, "down")
+        t.expectEqual(events[0].1, 2.0)
+
+        // Synthetic paste Cmd+V is ignored even while Right Option is physically held.
+        listener.process(HotkeyEvent(kind: .keyDown(isRepeat: false), keyCode: UInt16(kVK_ANSI_V), modifierFlags: .command, timestamp: 2.05, isSynthetic: true))
+        t.expectEqual(events.count, 1)
+
+        // Missed release (e.g. during Secure Input): next physical Right Option press recovers instead of being dropped.
+        listener.process(HotkeyEvent(kind: .flagsChanged, keyCode: UInt16(kVK_RightOption), modifierFlags: rightOptFlags, timestamp: 5.0))
+        t.expectEqual(events.map(\.0), ["down", "up", "down"])
+        t.expectEqual(events[2].1, 5.0)
+
+        // Normal release fires up with event timestamp.
+        listener.process(HotkeyEvent(kind: .flagsChanged, keyCode: UInt16(kVK_RightOption), modifierFlags: [], timestamp: 5.04))
+        t.expectEqual(events.map(\.0), ["down", "up", "down", "up"])
+        t.expectEqual(events[3].1, 5.04)
+    }
+
+    t.run("modifier-only listener detects missed release when another event has cleared flags") {
+        let listener = HotkeyListener(hotkey: .pushToTalkDefault)
+        var events: [String] = []
+        listener.onKeyDown = { _ in events.append("down") }
+        listener.onKeyUp = { _ in events.append("up") }
+
+        let rightOptFlags = NSEvent.ModifierFlags(rawValue: NSEvent.ModifierFlags.option.rawValue | 0x0040)
+        listener.process(HotkeyEvent(kind: .flagsChanged, keyCode: UInt16(kVK_RightOption), modifierFlags: rightOptFlags, timestamp: 1.0))
+        // User released Option during Secure Input, then typed 'a' with empty flags.
+        listener.process(HotkeyEvent(kind: .keyDown(isRepeat: false), keyCode: UInt16(kVK_ANSI_A), modifierFlags: [], timestamp: 2.0))
+        t.expectEqual(events, ["down", "up"])
+    }
+
+    t.run("key-combo listener still fires keyUp if the modifier is released before the main key") {
+        let hotkey = Hotkey(trigger: .keyCombo, keyCode: UInt16(kVK_Space), modifiers: [.option])
+        let listener = HotkeyListener(hotkey: hotkey)
+        var events: [String] = []
+        listener.onKeyDown = { _ in events.append("down") }
+        listener.onKeyUp = { _ in events.append("up") }
+
+        listener.process(HotkeyEvent(kind: .keyDown(isRepeat: false), keyCode: UInt16(kVK_Space), modifierFlags: [.option], timestamp: 1.0))
+        listener.process(HotkeyEvent(kind: .flagsChanged, keyCode: UInt16(kVK_Option), modifierFlags: [], timestamp: 1.2))
+        listener.process(HotkeyEvent(kind: .keyUp, keyCode: UInt16(kVK_Space), modifierFlags: [], timestamp: 1.25))
+        t.expectEqual(events, ["down", "up"])
+    }
+
+    t.run("modifier-combo listener recovers if a non-flags event arrives after release was missed") {
+        let listener = HotkeyListener(hotkey: .languagePickerDefault)
+        var events: [String] = []
+        listener.onKeyDown = { _ in events.append("down") }
+        listener.onKeyUp = { _ in events.append("up") }
+
+        listener.process(HotkeyEvent(kind: .flagsChanged, keyCode: UInt16(kVK_Shift), modifierFlags: [.option, .shift], timestamp: 1.0))
+        listener.process(HotkeyEvent(kind: .keyDown(isRepeat: false), keyCode: UInt16(kVK_Return), modifierFlags: [], timestamp: 2.0))
+        t.expectEqual(events, ["down", "up"])
+    }
 }
 
 @MainActor
@@ -301,6 +373,17 @@ func runSpeechDetectorTests(_ t: TestHarness) {
     t.run("voice well above the noise floor is speech") {
         let samples = noise(1, amplitude: 0.002) + tone(0.8, amplitude: 0.1) + noise(1, amplitude: 0.002)
         t.expect(SpeechDetector.containsSpeech(samples, sampleRate: rate))
+    }
+
+    t.run("continuous speech without leading or trailing silence is still detected") {
+        let samples = tone(0.45, amplitude: 0.1)
+        t.expect(SpeechDetector.containsSpeech(samples, sampleRate: rate))
+    }
+
+    t.run("short one-word speech is detected while steady loud noise is not") {
+        let shortWord = noise(0.1, amplitude: 0.002) + tone(0.18, amplitude: 0.1) + noise(0.1, amplitude: 0.002)
+        t.expect(SpeechDetector.containsSpeech(shortWord, sampleRate: rate))
+        t.expect(!SpeechDetector.containsSpeech(noise(2, amplitude: 0.015), sampleRate: rate))
     }
 
     t.run("an empty recording is not speech") {

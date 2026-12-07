@@ -69,26 +69,32 @@ final class OverlayModel: ObservableObject {
 
 struct OverlayView: View {
     @ObservedObject var model: OverlayModel
-    @ObservedObject var level: LevelMeter
 
     init(model: OverlayModel) {
         self.model = model
-        self.level = model.level
     }
 
     var body: some View {
         VStack {
             if model.phase != .hidden {
-                OverlayPill(phase: model.phase, model: model, level: level.level)
+                OverlayPill(phase: model.phase, model: model, level: 0, liveMeter: model.level)
                     .transition(.asymmetric(
-                        insertion: .scale(scale: 0.8, anchor: .top).combined(with: .opacity).combined(with: .offset(y: -12)),
-                        removal: .opacity.combined(with: .offset(y: -8))
+                        insertion: .scale(scale: 0.86, anchor: .top).combined(with: .opacity).combined(with: .offset(y: -10)),
+                        removal: .opacity.combined(with: .offset(y: -6))
                     ))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .padding(.top, 6)
-        .animation(.spring(response: 0.38, dampingFraction: 0.78), value: model.phase)
+        .animation(.spring(response: 0.22, dampingFraction: 0.84), value: model.phase)
+    }
+}
+
+private struct LiveSpectrumBars: View {
+    @ObservedObject var level: LevelMeter
+
+    var body: some View {
+        SpectrumBars(mode: .live(level.level))
     }
 }
 
@@ -96,6 +102,7 @@ struct OverlayPill: View {
     var phase: OverlayPhase
     @ObservedObject var model: OverlayModel
     var level: Float
+    var liveMeter: LevelMeter? = nil
 
     var body: some View {
         HStack(spacing: 10) {
@@ -143,7 +150,11 @@ struct OverlayPill: View {
         case .hidden:
             EmptyView()
         case .listening:
-            SpectrumBars(mode: .live(level))
+            if let liveMeter {
+                LiveSpectrumBars(level: liveMeter)
+            } else {
+                SpectrumBars(mode: .live(level))
+            }
         case .transcribing:
             SpectrumBars(mode: .thinking)
         case .result(let result):

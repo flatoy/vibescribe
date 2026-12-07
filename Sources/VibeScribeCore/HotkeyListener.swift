@@ -61,10 +61,18 @@ struct Hotkey: Equatable, Codable, Sendable {
 
     func isModifierActive(_ event: NSEvent) -> Bool {
         guard event.keyCode == keyCode else { return false }
-        if let deviceMask = Hotkey.deviceMask(forKeyCode: keyCode) {
-            return event.modifierFlags.rawValue & deviceMask != 0
+        return isModifierStillHeld(in: event.modifierFlags)
+    }
+
+    /// Checks whether this modifier key is held in `flags`, using device-dependent bits to tell
+    /// left and right keys apart when present and falling back to the generic flag otherwise.
+    func isModifierStillHeld(in flags: NSEvent.ModifierFlags) -> Bool {
+        if let deviceMask = Hotkey.deviceMask(forKeyCode: keyCode),
+           let pairMask = Hotkey.devicePairMask(forKeyCode: keyCode),
+           flags.rawValue & pairMask != 0 {
+            return flags.rawValue & deviceMask != 0
         }
-        return Hotkey.modifierFlag(forKeyCode: keyCode).map { event.modifierFlags.contains($0) } ?? false
+        return Hotkey.modifierFlag(forKeyCode: keyCode).map { flags.contains($0) } ?? false
     }
 
     /// Device-dependent bits (IOKit `NX_DEVICE*KEYMASK`) tell the left and right keys apart.
@@ -78,6 +86,16 @@ struct Hotkey: Equatable, Codable, Sendable {
         case kVK_Option: return 0x0020
         case kVK_RightOption: return 0x0040
         case kVK_RightControl: return 0x2000
+        default: return nil
+        }
+    }
+
+    private static func devicePairMask(forKeyCode keyCode: UInt16) -> UInt? {
+        switch Int(keyCode) {
+        case kVK_Control, kVK_RightControl: return 0x0001 | 0x2000
+        case kVK_Shift, kVK_RightShift: return 0x0002 | 0x0004
+        case kVK_Command, kVK_RightCommand: return 0x0008 | 0x0010
+        case kVK_Option, kVK_RightOption: return 0x0020 | 0x0040
         default: return nil
         }
     }
@@ -186,84 +204,217 @@ struct Hotkey: Equatable, Codable, Sendable {
 
 extension NSEvent.ModifierFlags: @retroactive @unchecked Sendable {}
 
+/// Event fields needed by `HotkeyListener`, detached from `NSEvent` for testability and isolation.
+struct HotkeyEvent: Sendable {
+    enum Kind: Equatable, Sendable {
+        case keyDown(isRepeat: Bool)
+        case keyUp
+        case flagsChanged
+    }
+
+    let kind: Kind
+    let keyCode: UInt16
+    let modifierFlags: NSEvent.ModifierFlags
+    let timestamp: TimeInterval
+    let isSynthetic: Bool
+
+    init(
+        kind: Kind,
+        keyCode: UInt16,
+        modifierFlags: NSEvent.ModifierFlags,
+        timestamp: TimeInterval,
+        isSynthetic: Bool = false
+    ) {
+        self.kind = kind
+        self.keyCode = keyCode
+        self.modifierFlags = modifierFlags
+        self.timestamp = timestamp
+        self.isSynthetic = isSynthetic
+    }
+
+    init?(_ event: NSEvent) {
+        let kind: Kind
+        switch event.type {
+        case .keyDown: kind = .keyDown(isRepeat: event.isARepeat)
+        case .keyUp: kind = .keyUp
+        case .flagsChanged: kind = .flagsChanged
+        default: return nil
+        }
+        self.kind = kind
+        self.keyCode = event.keyCode
+        self.modifierFlags = event.modifierFlags
+        self.timestamp = event.timestamp
+        self.isSynthetic = event.cgEvent?.getIntegerValueField(.eventSourceUserData) == TextOutput.syntheticEventTag
+    }
+}
+
+/// Cleans up NSEvent monitors on deallocation without violating MainActor deinit isolation.
+private final class EventMonitorBag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var monitors: [Any] = []
+
+    func replace(with newMonitors: [Any]) {
+        let old: [Any] = lock.withLock {
+            let previous = monitors
+            monitors = newMonitors
+            return previous
+        }
+        for monitor in old {
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+
+    func removeAll() {
+        replace(with: [])
+    }
+
+    deinit {
+        removeAll()
+    }
+}
+
+@MainActor
 final class HotkeyListener {
     var hotkey: Hotkey
-    var onKeyDown: (() -> Void)?
-    var onKeyUp: (() -> Void)?
+    var onKeyDown: ((TimeInterval) -> Void)?
+    var onKeyUp: ((TimeInterval) -> Void)?
+    /// Fired when a non-modifier key (other than Escape) is pressed while a `.modifierOnly` hotkey is physically held.
+    var onOtherKeyDown: ((TimeInterval) -> Void)?
 
-    private var globalMonitor: Any?
-    private var localMonitor: Any?
+    private let monitors = EventMonitorBag()
     private var modifierComboHeld = false
     private var modifierHeld = false
+    private var keyComboHeld = false
+    private var lastEventTimestamp: TimeInterval?
 
     init(hotkey: Hotkey) {
         self.hotkey = hotkey
     }
 
-    deinit {
-        stop()
-    }
-
     func start() {
         stop()
 
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
-            self?.handle(event: event)
+        var installed: [Any] = []
+        let global = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
+            guard let parsed = HotkeyEvent(event) else { return }
+            MainActor.assumeIsolated { self?.process(parsed) }
+        }
+        if let global {
+            installed.append(global)
         }
 
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
-            self?.handle(event: event)
+        let local = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
+            if let parsed = HotkeyEvent(event) {
+                MainActor.assumeIsolated { self?.process(parsed) }
+            }
             return event
         }
+        if let local {
+            installed.append(local)
+        }
+        monitors.replace(with: installed)
     }
 
     func stop() {
-        if let globalMonitor {
-            NSEvent.removeMonitor(globalMonitor)
-        }
-        if let localMonitor {
-            NSEvent.removeMonitor(localMonitor)
-        }
-        globalMonitor = nil
-        localMonitor = nil
+        monitors.removeAll()
         modifierComboHeld = false
         modifierHeld = false
+        keyComboHeld = false
+        lastEventTimestamp = nil
     }
 
-    private func handle(event: NSEvent) {
+    func process(_ event: HotkeyEvent) {
+        guard !event.isSynthetic else { return }
+
         switch hotkey.trigger {
         case .modifierOnly:
-            guard event.type == .flagsChanged, event.keyCode == hotkey.keyCode else { return }
-            let isHeld = hotkey.isModifierActive(event)
-            guard isHeld != modifierHeld else { return }
-            modifierHeld = isHeld
-            if isHeld {
-                onKeyDown?()
-            } else {
-                onKeyUp?()
-            }
+            processModifierOnly(event)
         case .keyCombo:
-            guard hotkey.matchesKeyEvent(event) else { return }
-            switch event.type {
-            case .keyDown where !event.isARepeat:
-                onKeyDown?()
-            case .keyUp:
-                onKeyUp?()
-            default:
-                break
-            }
+            processKeyCombo(event)
         case .modifierCombo:
-            guard event.type == .flagsChanged else { return }
+            processModifierCombo(event)
+        }
+    }
+
+    private func processModifierOnly(_ event: HotkeyEvent) {
+        if event.kind == .flagsChanged, event.keyCode == hotkey.keyCode {
+            let isHeld = hotkey.isModifierStillHeld(in: event.modifierFlags)
+            if isHeld == modifierHeld, lastEventTimestamp == event.timestamp { return }
+            lastEventTimestamp = event.timestamp
+
+            if isHeld {
+                // If a previous release was lost (e.g. Secure Input or focus transition),
+                // recover cleanly before delivering the new physical press.
+                if modifierHeld {
+                    modifierHeld = false
+                    onKeyUp?(event.timestamp)
+                }
+                modifierHeld = true
+                onKeyDown?(event.timestamp)
+            } else if modifierHeld {
+                modifierHeld = false
+                onKeyUp?(event.timestamp)
+            }
+            return
+        }
+
+        guard modifierHeld else { return }
+        if !hotkey.isModifierStillHeld(in: event.modifierFlags) {
+            modifierHeld = false
+            lastEventTimestamp = event.timestamp
+            onKeyUp?(event.timestamp)
+            return
+        }
+        if case .keyDown(let isRepeat) = event.kind, !isRepeat, event.keyCode != UInt16(kVK_Escape) {
+            onOtherKeyDown?(event.timestamp)
+        }
+    }
+
+    private func processKeyCombo(_ event: HotkeyEvent) {
+        switch event.kind {
+        case .keyDown(let isRepeat) where !isRepeat:
+            guard event.keyCode == hotkey.keyCode,
+                  event.modifierFlags.intersection(Hotkey.comparisonMask) == hotkey.modifiers else { return }
+            if keyComboHeld, lastEventTimestamp == event.timestamp { return }
+            lastEventTimestamp = event.timestamp
+            if keyComboHeld {
+                keyComboHeld = false
+                onKeyUp?(event.timestamp)
+            }
+            keyComboHeld = true
+            onKeyDown?(event.timestamp)
+        case .keyUp:
+            guard keyComboHeld, event.keyCode == hotkey.keyCode else { return }
+            keyComboHeld = false
+            lastEventTimestamp = event.timestamp
+            onKeyUp?(event.timestamp)
+        case .flagsChanged:
+            guard keyComboHeld, !hotkey.modifiers.isEmpty else { return }
             let normalized = event.modifierFlags.intersection(Hotkey.comparisonMask)
-            let required = hotkey.modifiers
-            let isHeld = !required.isEmpty && normalized.intersection(required) == required
+            guard !normalized.isSuperset(of: hotkey.modifiers) else { return }
+            keyComboHeld = false
+            lastEventTimestamp = event.timestamp
+            onKeyUp?(event.timestamp)
+        default:
+            break
+        }
+    }
+
+    private func processModifierCombo(_ event: HotkeyEvent) {
+        let normalized = event.modifierFlags.intersection(Hotkey.comparisonMask)
+        let required = hotkey.modifiers
+        let isHeld = !required.isEmpty && normalized.intersection(required) == required
+        if event.kind == .flagsChanged {
             guard isHeld != modifierComboHeld else { return }
             modifierComboHeld = isHeld
             if isHeld {
-                onKeyDown?()
+                onKeyDown?(event.timestamp)
             } else {
-                onKeyUp?()
+                onKeyUp?(event.timestamp)
             }
+        } else if modifierComboHeld, !isHeld {
+            modifierComboHeld = false
+            onKeyUp?(event.timestamp)
         }
     }
 }

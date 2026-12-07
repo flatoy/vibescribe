@@ -6,6 +6,8 @@ public enum HotkeyIntent: Equatable, Sendable {
     case handsFree
     case stopRecording
     case cancelRecording
+    /// Silently discards a nascent recording that turned out to be a modifier chord (e.g. Option+Backspace).
+    case suppressRecording
     case openLanguagePicker
 }
 
@@ -45,6 +47,9 @@ public final class HotkeyCoordinator {
     /// Set while the picker combo is held: its keys overlap the dictation key, and the
     /// two listeners see the same key event in either order.
     private var comboHeld = false
+    /// Set when a non-modifier key was pressed while holding a modifier-only dictation key,
+    /// suppressing the release so chords like Option+Backspace do not latch hands-free.
+    private var chordSuppressed = false
     private var pressedAt: TimeInterval?
     private var pendingStart: (any HotkeyCancellable)?
     private var pendingStop: (any HotkeyCancellable)?
@@ -63,6 +68,7 @@ public final class HotkeyCoordinator {
 
     public func primaryDown(at now: TimeInterval) {
         guard !comboHeld else { return }
+        chordSuppressed = false
         if mode == .tapOnly {
             tapOnlyDown()
             return
@@ -80,6 +86,11 @@ public final class HotkeyCoordinator {
 
     public func primaryUp(at now: TimeInterval) {
         guard !comboHeld else { return }
+        if chordSuppressed {
+            chordSuppressed = false
+            pressedAt = nil
+            return
+        }
         guard mode != .tapOnly else { return }
         guard let pressedAt else { return }
         let duration = now - pressedAt
@@ -97,22 +108,23 @@ public final class HotkeyCoordinator {
             pending.cancel()
             pendingStart = nil
             if isTap {
-                commitStart()
-                latched = true
-                pendingStop?.cancel()
-                pendingStop = nil
-                onIntent?(.handsFree)
+                if commitStart() {
+                    latched = true
+                    pendingStop?.cancel()
+                    pendingStop = nil
+                    onIntent?(.handsFree)
+                }
             }
             return
         }
 
         if isTap {
             if latched {
+                // Hands-free stop is deliberate: stop immediately so a follow-up tap can start right away.
                 latched = false
                 pendingStop?.cancel()
-                pendingStop = scheduler.schedule(after: stopDelay) { [weak self] in
-                    self?.commitStop()
-                }
+                pendingStop = nil
+                commitStop()
             } else {
                 latched = true
                 pendingStop?.cancel()
@@ -129,8 +141,28 @@ public final class HotkeyCoordinator {
         }
     }
 
+    /// Called when another key is pressed while a modifier-only dictation key is physically held.
+    public func otherKeyPressed(at now: TimeInterval) {
+        guard !comboHeld, let pressedAt else { return }
+        if let pending = pendingStart {
+            pending.cancel()
+            pendingStart = nil
+            self.pressedAt = nil
+            chordSuppressed = true
+            return
+        }
+        guard recording, !latched, (now - pressedAt) <= tapThreshold else { return }
+        self.pressedAt = nil
+        pendingStop?.cancel()
+        pendingStop = nil
+        recording = false
+        chordSuppressed = true
+        onIntent?(.suppressRecording)
+    }
+
     public func comboTriggered() {
         comboHeld = true
+        chordSuppressed = false
         pendingStart?.cancel()
         pendingStart = nil
         pendingStop?.cancel()
@@ -171,28 +203,31 @@ public final class HotkeyCoordinator {
         recording = false
         latched = false
         comboHeld = false
+        chordSuppressed = false
     }
 
     private func tapOnlyDown() {
         if recording {
-            guard pendingStop == nil else { return }
-            pendingStop = scheduler.schedule(after: 0) { [weak self] in
-                self?.commitStop()
-            }
+            pendingStop?.cancel()
+            pendingStop = nil
+            commitStop()
             return
         }
         guard pendingStart == nil else { return }
         pendingStart = scheduler.schedule(after: comboDebounce) { [weak self] in
             guard let self else { return }
-            self.commitStart()
-            self.onIntent?(.handsFree)
+            if self.commitStart() {
+                self.onIntent?(.handsFree)
+            }
         }
     }
 
-    private func commitStart() {
+    @discardableResult
+    private func commitStart() -> Bool {
         pendingStart = nil
         recording = true
         onIntent?(.startRecording)
+        return recording
     }
 
     private func commitStop() {

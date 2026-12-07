@@ -1,30 +1,70 @@
 import AVFoundation
 import Foundation
+import struct os.OSAllocatedUnfairLock
 @testable import VibeScribeCore
 
 @MainActor
 private final class FakeAudioCapture: RecordingSessionAudioCapture {
-    var onBuffer: ((AVAudioPCMBuffer) -> Void)?
-    var onConfigurationChanged: (() -> Void)?
+    var onConfigurationChanged: (@Sendable (UUID) -> Void)?
+    var onBuffer: (@Sendable (AVAudioPCMBuffer) -> Void)?
     var inputDeviceUID: String?
 
     var startError: Error?
+    var deferStart = false
+    var deferStop = false
     var startCalls = 0
     var stopCalls = 0
+    var lastToken: UUID?
     var nextFormat = AudioStreamFormat(sampleRate: 16000, channels: 1)
 
-    func start() throws -> AudioStreamFormat {
-        if let startError { throw startError }
+    private var pendingStarts: [(token: UUID, callback: @MainActor (Result<AudioStreamFormat, Error>) -> Void)] = []
+    private var pendingStops: [(token: UUID, callback: @MainActor () -> Void)] = []
+
+    func start(
+        token: UUID,
+        inputDeviceUID: String?,
+        onBuffer: @escaping @Sendable (AVAudioPCMBuffer) -> Void,
+        onStarted: @escaping @MainActor (Result<AudioStreamFormat, Error>) -> Void
+    ) {
+        self.inputDeviceUID = inputDeviceUID
+        self.onBuffer = onBuffer
+        lastToken = token
+        if deferStart {
+            startCalls += 1
+            pendingStarts.append((token, onStarted))
+            return
+        }
+        if let startError {
+            onStarted(.failure(startError))
+            return
+        }
         startCalls += 1
-        return nextFormat
+        onStarted(.success(nextFormat))
     }
 
-    func stop() {
+    func stop(token: UUID, onStopped: @escaping @MainActor () -> Void) {
         stopCalls += 1
+        if deferStop {
+            pendingStops.append((token, onStopped))
+            return
+        }
+        onStopped()
     }
 
-    func fireConfigurationChanged() {
-        onConfigurationChanged?()
+    func completeNextStart(_ result: Result<AudioStreamFormat, Error>? = nil) {
+        guard !pendingStarts.isEmpty else { return }
+        let item = pendingStarts.removeFirst()
+        item.callback(result ?? .success(nextFormat))
+    }
+
+    func completeNextStop() {
+        guard !pendingStops.isEmpty else { return }
+        let item = pendingStops.removeFirst()
+        item.callback()
+    }
+
+    func fireConfigurationChanged(for token: UUID? = nil) {
+        onConfigurationChanged?(token ?? lastToken ?? UUID())
     }
 }
 
@@ -32,32 +72,48 @@ private final class FakeTranscription: RecordingSessionTranscription, @unchecked
     var startError: Error?
     var startCalls = 0
     var sendCalls = 0
+    var sentByID: [UUID: Int] = [:]
     var cancelCalls = 0
+    var cancelledIDs: [UUID] = []
     var lastLanguage: WhisperLanguage?
-    var pendingFinishCallbacks: [@Sendable (TranscriptionOutcome) -> Void] = []
+    var pendingFinishCallbacks: [(id: UUID, callback: @Sendable (TranscriptionOutcome) -> Void)] = []
 
-    func start(language: WhisperLanguage) throws {
+    func start(id: UUID, language: WhisperLanguage) throws {
         if let startError { throw startError }
         startCalls += 1
         lastLanguage = language
     }
 
-    func sendAudio(buffer: AVAudioPCMBuffer) {
+    func sendAudio(buffer: AVAudioPCMBuffer, for id: UUID) {
         sendCalls += 1
+        sentByID[id, default: 0] += 1
     }
 
-    func finish(onFinished: @Sendable @escaping (TranscriptionOutcome) -> Void) {
-        pendingFinishCallbacks.append(onFinished)
+    func finish(id: UUID, onFinished: @Sendable @escaping (TranscriptionOutcome) -> Void) {
+        pendingFinishCallbacks.append((id, onFinished))
     }
 
-    func cancel() {
+    func cancel(id: UUID) {
         cancelCalls += 1
+        cancelledIDs.append(id)
+        pendingFinishCallbacks.removeAll { $0.id == id }
+    }
+
+    func cancelAll() {
+        cancelCalls += 1
+        pendingFinishCallbacks.removeAll()
     }
 
     func complete(_ outcome: TranscriptionOutcome) {
         let callbacks = pendingFinishCallbacks
         pendingFinishCallbacks.removeAll()
-        for callback in callbacks { callback(outcome) }
+        for entry in callbacks { entry.callback(outcome) }
+    }
+
+    func completeFirst(_ outcome: TranscriptionOutcome) {
+        guard !pendingFinishCallbacks.isEmpty else { return }
+        let first = pendingFinishCallbacks.removeFirst()
+        first.callback(outcome)
     }
 }
 
@@ -368,5 +424,214 @@ func runRecordingSessionTests(_ t: TestHarness) {
         audio.fireConfigurationChanged()
         t.expectEqual(session.state, .recording)
         t.expectEqual(ends, [.noSpeech])
+    }
+
+    t.run("new recording can start immediately while previous recording is transcribing") {
+        let (session, _, transcription, _, _) = makeSession()
+        var results: [FinalTranscript] = []
+        session.onEnded = { end in
+            if case .transcript(let transcript) = end { results.append(transcript) }
+        }
+
+        t.expect(session.start(language: .english, targetAppName: "Slack"))
+        session.stop()
+        t.expectEqual(session.state, .finalizing)
+
+        // Start a second recording while the first is still transcribing!
+        t.expect(session.start(language: .english, targetAppName: "Terminal"))
+        t.expectEqual(session.state, .recording)
+        t.expect(session.isRecording)
+
+        // First finishes while second is still recording: delivers first transcript, stays recording!
+        transcription.completeFirst(.success("first sentence"))
+        t.expectEqual(session.state, .recording)
+        t.expectEqual(results.map(\.text), ["first sentence"])
+        t.expectEqual(results.map(\.appName), ["Slack"])
+
+        // Second stops and finishes: returns to idle and delivers second transcript.
+        session.stop()
+        t.expectEqual(session.state, .finalizing)
+        transcription.completeFirst(.success("second sentence"))
+        t.expectEqual(session.state, .idle)
+        t.expectEqual(results.map(\.text), ["first sentence", "second sentence"])
+        t.expectEqual(results.map(\.appName), ["Slack", "Terminal"])
+    }
+
+    t.run("cancelling an active pipelined recording keeps the earlier transcription running") {
+        let (session, _, transcription, _, _) = makeSession()
+        var texts: [String] = []
+        session.onEnded = { end in
+            if case .transcript(let transcript) = end { texts.append(transcript.text) }
+        }
+
+        session.start(language: .english)
+        session.stop()
+        session.start(language: .english)
+        session.cancel()
+
+        t.expectEqual(session.state, .finalizing)
+        transcription.completeFirst(.success("still delivered"))
+        t.expectEqual(session.state, .idle)
+        t.expectEqual(texts, ["still delivered"])
+    }
+
+    t.run("async audio capture failure after a newer recording started is ignored") {
+        let (session, audio, transcription, _, _) = makeSession()
+        audio.deferStart = true
+        var ends: [SessionEnd] = []
+        session.onEnded = { ends.append($0) }
+
+        t.expect(session.start(language: .english))
+        session.cancel()
+        t.expect(session.start(language: .english))
+        // Late failure for the first (cancelled) capture must not affect the second.
+        audio.completeNextStart(.failure(AudioCaptureError.noInput))
+        t.expectEqual(session.state, .recording)
+        t.expectEqual(ends, [])
+
+        audio.completeNextStart(.success(audio.nextFormat))
+        session.stop()
+        transcription.completeFirst(.success("worked"))
+        t.expectEqual(session.state, .idle)
+        t.expectEqual(ends.count, 1)
+    }
+
+    t.run("stop waits for audio capture to flush before starting transcription") {
+        let (session, audio, transcription, _, _) = makeSession()
+        audio.deferStop = true
+        var texts: [String] = []
+        session.onEnded = { end in
+            if case .transcript(let transcript) = end { texts.append(transcript.text) }
+        }
+
+        session.start(language: .english)
+        session.stop()
+        t.expectEqual(session.state, .finalizing)
+        t.expectEqual(transcription.pendingFinishCallbacks.count, 0)
+
+        // New recording can start immediately even while previous audio stop is still flushing.
+        t.expect(session.start(language: .english))
+        t.expectEqual(session.state, .recording)
+
+        audio.completeNextStop()
+        t.expectEqual(transcription.pendingFinishCallbacks.count, 1)
+        transcription.completeFirst(.success("first"))
+        t.expectEqual(texts, ["first"])
+        t.expectEqual(session.state, .recording)
+    }
+}
+
+private final class SignalGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var opened = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if opened {
+                lock.unlock()
+                continuation.resume()
+            } else {
+                waiters.append(continuation)
+                lock.unlock()
+            }
+        }
+    }
+
+    func open() {
+        let toResume: [CheckedContinuation<Void, Never>] = lock.withLock {
+            opened = true
+            let current = waiters
+            waiters.removeAll()
+            return current
+        }
+        toResume.forEach { $0.resume() }
+    }
+}
+
+private actor PipelinedFakeEngine: SpeechEngine {
+    private let firstGate: SignalGate
+    private var callIndex = 0
+    private var lastTask: Task<EngineResult, Error>?
+
+    init(firstGate: SignalGate) {
+        self.firstGate = firstGate
+    }
+
+    func prepare() async throws {}
+
+    func transcribe(segments: [AudioSegment], language: WhisperLanguage, vocabulary: String) async throws -> EngineResult {
+        callIndex += 1
+        let index = callIndex
+        let sampleCount = segments.reduce(0) { $0 + $1.samples.count }
+        let previous = lastTask
+        let gate = firstGate
+        let task = Task {
+            if let previous { _ = try? await previous.value }
+            if index == 1 { await gate.wait() }
+            try Task.checkCancellation()
+            return EngineResult(text: "rec-\(index)-\(sampleCount)", language: language.whisperCode)
+        }
+        lastTask = task
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+}
+
+@MainActor
+func runWhisperKitClientPipeliningTests(_ t: TestHarness) async {
+    func makeBuffer(frames: AVAudioFrameCount) -> AVAudioPCMBuffer {
+        let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames)!
+        buffer.frameLength = frames
+        return buffer
+    }
+
+    let firstGate = SignalGate()
+    let engine = PipelinedFakeEngine(firstGate: firstGate)
+    let client = WhisperKitClient()
+    client.install(engine)
+
+    let id1 = UUID()
+    let id2 = UUID()
+    let completed = OSAllocatedUnfairLock<[(UUID, TranscriptionOutcome)]>(initialState: [])
+
+    do {
+        try client.start(id: id1, language: .english)
+        client.sendAudio(buffer: makeBuffer(frames: 400), for: id1)
+        client.finish(id: id1) { outcome in
+            completed.withLock { $0.append((id1, outcome)) }
+        }
+
+        // Start and finish recording 2 while recording 1 is still transcribing.
+        try client.start(id: id2, language: .english)
+        client.sendAudio(buffer: makeBuffer(frames: 800), for: id2)
+        // A stray late buffer tagged for id1 must not contaminate id2.
+        client.sendAudio(buffer: makeBuffer(frames: 100), for: id1)
+        client.finish(id: id2) { outcome in
+            completed.withLock { $0.append((id2, outcome)) }
+        }
+
+        // Let recording 1 finish; both should complete in order with isolated buffers.
+        firstGate.open()
+        for _ in 0..<200 where completed.withLock({ $0.count }) < 2 {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+    } catch {
+        t.run("WhisperKitClient pipelines overlapping recordings without cancelling earlier work") { throw error }
+        return
+    }
+
+    let results = completed.withLock { $0 }
+    t.run("WhisperKitClient pipelines overlapping recordings without cancelling earlier work") {
+        t.expectEqual(results.count, 2)
+        t.expectEqual(results[0].0, id1)
+        t.expectEqual(results[0].1, .success("rec-1-400", language: "en"))
+        t.expectEqual(results[1].0, id2)
+        t.expectEqual(results[1].1, .success("rec-2-800", language: "en"))
     }
 }

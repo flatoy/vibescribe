@@ -31,8 +31,6 @@ public final class VibeScribeApp: NSObject, NSApplicationDelegate {
     private var languagePickerHotkeyListener: HotkeyListener?
     private var escapeListener: HotkeyListener?
     private var isRecordingShortcut = false
-    /// The app that was frontmost when recording started; transcripts go there.
-    private var targetAppName: String?
     /// The last app other than VibeScribe, for "Paste again".
     private var lastExternalApp: NSRunningApplication?
     private var cancellables = Set<AnyCancellable>()
@@ -113,7 +111,7 @@ public final class VibeScribeApp: NSObject, NSApplicationDelegate {
             self.logger.append("Shortcut changed to \(hotkey.displayName).")
         }
 
-        hotkeyCoordinator = HotkeyCoordinator(scheduler: DispatchHotkeyScheduler())
+        hotkeyCoordinator = HotkeyCoordinator(scheduler: DispatchHotkeyScheduler(), stopDelay: 0.12)
         hotkeyCoordinator.onIntent = { [weak self] intent in self?.handle(intent: intent) }
         observePreferences()
         observeFrontmostApp()
@@ -131,6 +129,7 @@ public final class VibeScribeApp: NSObject, NSApplicationDelegate {
 
     public func applicationWillTerminate(_ notification: Notification) {
         NotificationCenter.default.removeObserver(self)
+        history?.flush()
     }
 
     @objc private func handleAppDidBecomeActive(_ notification: Notification) {
@@ -191,7 +190,7 @@ public final class VibeScribeApp: NSObject, NSApplicationDelegate {
             .sink { [weak self] mode in
                 // Switching modes resets the coordinator, so end any recording cleanly first.
                 if self?.recordingSession.isActive == true {
-                    self?.recordingSession.cancel()
+                    self?.recordingSession.cancelAll()
                     self?.overlay.show(.cancelled)
                 }
                 self?.hotkeyCoordinator.mode = switch mode {
@@ -245,14 +244,15 @@ public final class VibeScribeApp: NSObject, NSApplicationDelegate {
         }
 
         let listener = HotkeyListener(hotkey: preferences.pushToTalkHotkey)
-        listener.onKeyDown = { [weak self] in self?.hotkeyCoordinator.primaryDown(at: CACurrentMediaTime()) }
-        listener.onKeyUp = { [weak self] in self?.hotkeyCoordinator.primaryUp(at: CACurrentMediaTime()) }
+        listener.onKeyDown = { [weak self] timestamp in self?.hotkeyCoordinator.primaryDown(at: timestamp) }
+        listener.onKeyUp = { [weak self] timestamp in self?.hotkeyCoordinator.primaryUp(at: timestamp) }
+        listener.onOtherKeyDown = { [weak self] timestamp in self?.hotkeyCoordinator.otherKeyPressed(at: timestamp) }
         listener.start()
         hotkeyListener = listener
 
         let picker = HotkeyListener(hotkey: preferences.languagePickerHotkey)
-        picker.onKeyDown = { [weak self] in self?.hotkeyCoordinator.comboTriggered() }
-        picker.onKeyUp = { [weak self] in self?.hotkeyCoordinator.comboReleased() }
+        picker.onKeyDown = { [weak self] _ in self?.hotkeyCoordinator.comboTriggered() }
+        picker.onKeyUp = { [weak self] _ in self?.hotkeyCoordinator.comboReleased() }
         picker.start()
         languagePickerHotkeyListener = picker
     }
@@ -265,7 +265,7 @@ public final class VibeScribeApp: NSObject, NSApplicationDelegate {
         }
         guard escapeListener == nil else { return }
         let listener = HotkeyListener(hotkey: .escape)
-        listener.onKeyDown = { [weak self] in self?.escapePressed() }
+        listener.onKeyDown = { [weak self] _ in self?.escapePressed() }
         listener.start()
         escapeListener = listener
     }
@@ -305,7 +305,19 @@ public final class VibeScribeApp: NSObject, NSApplicationDelegate {
         case .cancelRecording:
             guard recordingSession.isActive else { return }
             recordingSession.cancel()
-            overlay.show(.cancelled)
+            if recordingSession.state == .finalizing {
+                overlay.showTranscribing()
+            } else {
+                overlay.show(.cancelled)
+            }
+        case .suppressRecording:
+            guard recordingSession.isRecording else { return }
+            recordingSession.cancel()
+            if recordingSession.state == .finalizing {
+                overlay.showTranscribing()
+            } else {
+                overlay.hide()
+            }
         case .openLanguagePicker:
             // A recording started by pressing the dictation key first was just cancelled; don't flash it.
             overlay.hide()
@@ -316,7 +328,7 @@ public final class VibeScribeApp: NSObject, NSApplicationDelegate {
     private func startRecording() {
         let setup = models.active
         guard setup.isReady else {
-            resetCoordinatorSoon()
+            hotkeyCoordinator.reset()
             switch setup.state {
             case _ where !setup.isRunning:
                 preferences.hasCompletedOnboarding ? settingsWindowController.show(page: .model) : onboardingWindowController.show()
@@ -331,10 +343,10 @@ public final class VibeScribeApp: NSObject, NSApplicationDelegate {
             )
             return
         }
-        permissions.refresh()
+        permissions.refreshMicrophone()
         guard permissions.microphone == .authorized else {
             // Without access macOS supplies silence, so don't record at all.
-            resetCoordinatorSoon()
+            hotkeyCoordinator.reset()
             logger.append("Recording blocked: microphone access is \(permissions.microphone.rawValue.lowercased()).", level: .warning)
             if permissions.microphone == .notDetermined { permissions.requestMicrophone() }
             overlay.show(.microphoneOff, for: 2.5)
@@ -342,16 +354,21 @@ public final class VibeScribeApp: NSObject, NSApplicationDelegate {
         }
 
         let frontmost = NSWorkspace.shared.frontmostApplication
-        targetAppName = frontmost == NSRunningApplication.current ? "VibeScribe" : frontmost?.localizedName
-        if recordingSession.start(language: models.language(for: preferences.language), inputDeviceUID: preferences.microphoneUID) {
+        let targetAppName = frontmost == NSRunningApplication.current ? "VibeScribe" : frontmost?.localizedName
+        if recordingSession.start(
+            language: models.language(for: preferences.language),
+            inputDeviceUID: preferences.microphoneUID,
+            targetAppName: targetAppName
+        ) {
             if preferences.playSounds { Sounds.play(.start) }
             overlay.showListening(handsFree: false)
         } else {
-            resetCoordinatorSoon()
+            hotkeyCoordinator.reset()
         }
     }
 
     private func handle(end: SessionEnd) {
+        let activeNow = recordingSession.isActive
         switch end {
         case .transcript(let transcript):
             let result = context.output.deliver(transcript.text)
@@ -360,26 +377,36 @@ public final class VibeScribeApp: NSObject, NSApplicationDelegate {
                     text: transcript.text,
                     languageCode: transcript.languageCode,
                     duration: transcript.duration,
-                    appName: result == .pasted ? targetAppName : "Clipboard"
+                    appName: result == .pasted ? transcript.appName : "Clipboard"
                 ),
                 retention: preferences.historyRetention
             )
-            overlay.show(result == .pasted ? .pasted(words: transcript.wordCount) : .copied, for: result == .copied ? 2.2 : 1.3)
+            if !activeNow {
+                overlay.show(result == .pasted ? .pasted(words: transcript.wordCount) : .copied, for: result == .copied ? 2.2 : 1.3)
+            }
         case .noSpeech:
-            overlay.show(.noSpeech)
+            if !activeNow {
+                overlay.show(.noSpeech)
+            }
         case .failed(let message):
-            overlay.show(.failed(message), for: 2.5)
+            if !activeNow {
+                overlay.show(.failed(message), for: 2.5)
+            }
         case .couldNotStart(let message):
-            resetCoordinatorSoon()
-            overlay.show(permissions.microphone == .authorized ? .failed(message) : .microphoneOff, for: 2.5)
+            if !recordingSession.isRecording {
+                hotkeyCoordinator.reset()
+                overlay.show(permissions.microphone == .authorized ? .failed(message) : .microphoneOff, for: 2.5)
+            }
         case .interrupted:
-            hotkeyCoordinator.reset()
-            overlay.show(.cancelled)
+            if !recordingSession.isRecording {
+                hotkeyCoordinator.reset()
+                if recordingSession.state == .finalizing {
+                    overlay.showTranscribing()
+                } else {
+                    overlay.show(.cancelled)
+                }
+            }
         }
-    }
-
-    private func resetCoordinatorSoon() {
-        DispatchQueue.main.async { [weak self] in self?.hotkeyCoordinator.reset() }
     }
 
     private func pasteAgain(_ entry: HistoryEntry) {

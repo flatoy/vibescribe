@@ -53,6 +53,7 @@ func main() async {
 
     print("RecordingSession")
     runRecordingSessionTests(harness)
+    await runWhisperKitClientPipeliningTests(harness)
 
     print("ModelDownload")
     await runModelDownloadTests(harness)

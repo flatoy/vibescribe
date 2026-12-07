@@ -1,5 +1,6 @@
 import AppKit
 
+@MainActor
 enum AppMenuBuilder {
     /// Shown while a window is open and VibeScribe is a regular app.
     static func build() -> NSMenu {

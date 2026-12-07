@@ -14,22 +14,31 @@ final class OverlayWindowController {
 
     init(model: OverlayModel) {
         self.model = model
+        // Build the panel upfront so the first keypress never waits on NSHostingView creation.
+        panel = makePanel()
         cancellable = model.$phase
-            .map { $0 != .hidden }
             .removeDuplicates()
-            .sink { [weak self] visible in
-                if visible { self?.show() } else { self?.scheduleOrderOut() }
+            .sink { [weak self] phase in
+                guard let self else { return }
+                switch phase {
+                case .hidden:
+                    self.scheduleOrderOut()
+                case .listening:
+                    self.show(reposition: true)
+                case .transcribing, .result:
+                    self.show(reposition: false)
+                }
             }
     }
 
-    private func show() {
+    private func show(reposition: Bool) {
         hideWork?.cancel()
         hideWork = nil
         if panel == nil {
             panel = makePanel()
         }
         guard let panel else { return }
-        if let screen = NSScreen.main {
+        if reposition || !panel.isVisible, let screen = NSScreen.main ?? NSScreen.screens.first {
             panel.setFrame(frame(on: screen), display: false)
         }
         panel.orderFrontRegardless()
@@ -37,11 +46,15 @@ final class OverlayWindowController {
 
     /// The pill animates out in SwiftUI; the panel leaves once that has finished.
     private func scheduleOrderOut() {
+        hideWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            self?.panel?.orderOut(nil)
+            MainActor.assumeIsolated {
+                guard let self, self.model.phase == .hidden else { return }
+                self.panel?.orderOut(nil)
+            }
         }
         hideWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: work)
     }
 
     private func makePanel() -> NSPanel {

@@ -38,6 +38,17 @@ final class Permissions: ObservableObject {
     }
 
     func refresh() {
+        refreshMicrophone()
+        // macOS answers this once per launch, so a grant shows after the app restarts.
+        // System Settings offers Quit & Reopen for that.
+        let input: PermissionStatus = CGPreflightListenEventAccess() ? .authorized : .denied
+        if input != inputMonitoring { inputMonitoring = input }
+        let ax: PermissionStatus = PasteAccess.isGranted ? .authorized : .denied
+        if ax != accessibility { accessibility = ax }
+    }
+
+    /// Lightweight microphone-only check for the recording hot path, avoiding Accessibility/TCC IPC.
+    func refreshMicrophone() {
         let mic: PermissionStatus
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized: mic = .authorized
@@ -46,12 +57,6 @@ final class Permissions: ObservableObject {
         @unknown default: mic = .denied
         }
         if mic != microphone { microphone = mic }
-        // macOS answers this once per launch, so a grant shows after the app restarts.
-        // System Settings offers Quit & Reopen for that.
-        let input: PermissionStatus = CGPreflightListenEventAccess() ? .authorized : .denied
-        if input != inputMonitoring { inputMonitoring = input }
-        let ax: PermissionStatus = PasteAccess.isGranted ? .authorized : .denied
-        if ax != accessibility { accessibility = ax }
     }
 
     /// Polls while a window that shows permissions is open, so rows update after System Settings.

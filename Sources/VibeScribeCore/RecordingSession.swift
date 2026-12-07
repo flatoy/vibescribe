@@ -1,13 +1,17 @@
 import AVFoundation
 import Foundation
+import struct os.OSAllocatedUnfairLock
 
 @MainActor
 protocol RecordingSessionAudioCapture: AnyObject {
-    var onBuffer: ((AVAudioPCMBuffer) -> Void)? { get set }
-    var onConfigurationChanged: (() -> Void)? { get set }
-    var inputDeviceUID: String? { get set }
-    func start() throws -> AudioStreamFormat
-    func stop()
+    var onConfigurationChanged: (@Sendable (UUID) -> Void)? { get set }
+    func start(
+        token: UUID,
+        inputDeviceUID: String?,
+        onBuffer: @escaping @Sendable (AVAudioPCMBuffer) -> Void,
+        onStarted: @escaping @MainActor (Result<AudioStreamFormat, Error>) -> Void
+    )
+    func stop(token: UUID, onStopped: @escaping @MainActor () -> Void)
 }
 
 enum TranscriptionOutcome: Sendable, Equatable {
@@ -17,16 +21,25 @@ enum TranscriptionOutcome: Sendable, Equatable {
 }
 
 protocol RecordingSessionTranscription: AnyObject, Sendable {
-    func start(language: WhisperLanguage) throws
-    func sendAudio(buffer: AVAudioPCMBuffer)
-    func finish(onFinished: @Sendable @escaping (TranscriptionOutcome) -> Void)
-    func cancel()
+    func start(id: UUID, language: WhisperLanguage) throws
+    func sendAudio(buffer: AVAudioPCMBuffer, for id: UUID)
+    func finish(id: UUID, onFinished: @Sendable @escaping (TranscriptionOutcome) -> Void)
+    func cancel(id: UUID)
+    func cancelAll()
 }
 
 struct FinalTranscript: Equatable, Sendable {
     let text: String
     let languageCode: String?
     let duration: TimeInterval
+    let appName: String?
+
+    init(text: String, languageCode: String?, duration: TimeInterval, appName: String? = nil) {
+        self.text = text
+        self.languageCode = languageCode
+        self.duration = duration
+        self.appName = appName
+    }
 
     var wordCount: Int {
         text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
@@ -51,6 +64,22 @@ final class RecordingSession: ObservableObject {
         case finalizing
     }
 
+    private struct ActiveCapture {
+        let id: UUID
+        let language: WhisperLanguage
+        let startedAt: Date
+        let inputDeviceUID: String?
+        let targetAppName: String?
+        var captureRestarts = 0
+    }
+
+    private struct PendingTranscription {
+        let id: UUID
+        let language: WhisperLanguage
+        let duration: TimeInterval
+        let targetAppName: String?
+    }
+
     @Published private(set) var state: State = .idle
     @Published private(set) var statusMessage: String = "Idle"
     @Published private(set) var sessionStartID: UUID = UUID()
@@ -63,16 +92,15 @@ final class RecordingSession: ObservableObject {
     private let transcription: any RecordingSessionTranscription
     private let transcript: TranscriptBuffer
     private let logger: Logger
-    private var language: WhisperLanguage = .automatic
-    private var recordedDuration: TimeInterval = 0
-    private var captureRestarts = 0
+    private var activeCapture: ActiveCapture?
+    private var pendingTranscriptions: [UUID: PendingTranscription] = [:]
 
     /// A device that changes format every time it opens would otherwise restart forever.
     static let maxCaptureRestarts = 5
 
     var onEnded: ((SessionEnd) -> Void)?
 
-    var isRecording: Bool { state == .recording }
+    var isRecording: Bool { activeCapture != nil }
     var isActive: Bool { state != .idle }
 
     init(
@@ -86,92 +114,211 @@ final class RecordingSession: ObservableObject {
         self.transcript = transcript
         self.logger = logger
 
-        audioCapture.onConfigurationChanged = { [weak self] in
+        audioCapture.onConfigurationChanged = { [weak self] token in
             self?.hopToMain {
-                self?.handleAudioConfigurationChanged()
+                self?.handleAudioConfigurationChanged(for: token)
             }
         }
     }
 
+    /// Starts capturing a new recording immediately. Never blocked by earlier recordings
+    /// that are still being transcribed in the background.
     @discardableResult
-    func start(language: WhisperLanguage, inputDeviceUID: String? = nil) -> Bool {
-        guard state == .idle else { return false }
+    func start(
+        language: WhisperLanguage,
+        inputDeviceUID: String? = nil,
+        targetAppName: String? = nil
+    ) -> Bool {
+        guard activeCapture == nil else { return false }
 
+        let id = UUID()
         do {
-            try transcription.start(language: language)
-            transcript.reset()
-            self.language = language
-            audioCapture.onBuffer = Self.bufferHandler(transcription: transcription, level: level)
-            audioCapture.inputDeviceUID = inputDeviceUID
-            let format = try audioCapture.start()
-            logger.append("Audio capture started (\(format.sampleRate) Hz, \(format.channels) ch).", level: .info)
-            captureRestarts = 0
-            state = .recording
-            sessionStartID = UUID()
-            startedAt = Date()
-            statusMessage = "Listening..."
-            logger.append("Language: \(language.displayName).", level: .info)
-            logger.append("Listening started.", level: .info)
-            return true
+            try transcription.start(id: id, language: language)
         } catch {
-            audioCapture.stop()
-            audioCapture.onBuffer = nil
-            transcription.cancel()
             statusMessage = "Failed to start recording: \(error.localizedDescription)"
             logger.append(statusMessage, level: .error)
             onEnded?(.couldNotStart(error.localizedDescription))
             return false
         }
+
+        let now = Date()
+        let capture = ActiveCapture(
+            id: id,
+            language: language,
+            startedAt: now,
+            inputDeviceUID: inputDeviceUID,
+            targetAppName: targetAppName
+        )
+        activeCapture = capture
+        transcript.reset()
+        level.reset()
+        sessionStartID = id
+        startedAt = now
+        statusMessage = "Listening..."
+        updateState()
+        logger.append("Language: \(language.displayName).", level: .info)
+        logger.append("Listening started.", level: .info)
+
+        startCapture(for: capture, isRestart: false)
+        return activeCapture?.id == id
     }
 
     func stop() {
-        guard state == .recording else { return }
-        audioCapture.stop()
-        audioCapture.onBuffer = nil
-        recordedDuration = startedAt.map { Date().timeIntervalSince($0) } ?? 0
+        guard let capture = activeCapture else { return }
+        activeCapture = nil
+        let duration = Date().timeIntervalSince(capture.startedAt)
+        pendingTranscriptions[capture.id] = PendingTranscription(
+            id: capture.id,
+            language: capture.language,
+            duration: duration,
+            targetAppName: capture.targetAppName
+        )
         level.reset()
-        state = .finalizing
+        startedAt = nil
         statusMessage = "Transcribing..."
-        logger.append(String(format: "Recording stopped · %.1f s", recordedDuration), level: .info)
+        updateState()
+        logger.append(String(format: "Recording stopped · %.1f s", duration), level: .info)
 
-        transcription.finish { @Sendable [weak self] outcome in
-            self?.hopToMain {
-                self?.finalizeStop(outcome)
+        audioCapture.stop(token: capture.id) { [weak self] in
+            self?.beginTranscription(for: capture.id)
+        }
+    }
+
+    /// Cancels the active recording (leaving earlier in-flight transcriptions running),
+    /// or cancels pending transcriptions if not currently recording.
+    func cancel() {
+        if let capture = activeCapture {
+            activeCapture = nil
+            startedAt = nil
+            level.reset()
+            transcript.reset()
+            audioCapture.stop(token: capture.id) {}
+            transcription.cancel(id: capture.id)
+            updateState()
+            statusMessage = state == .finalizing ? "Transcribing..." : "Idle"
+            logger.append("Recording cancelled.", level: .info)
+            return
+        }
+
+        guard !pendingTranscriptions.isEmpty else { return }
+        let ids = Array(pendingTranscriptions.keys)
+        pendingTranscriptions.removeAll()
+        for id in ids {
+            transcription.cancel(id: id)
+        }
+        transcript.reset()
+        updateState()
+        statusMessage = "Idle"
+        logger.append("Recording cancelled.", level: .info)
+    }
+
+    /// Cancels both the active recording and every in-flight transcription.
+    func cancelAll() {
+        guard isActive else { return }
+        if let capture = activeCapture {
+            activeCapture = nil
+            startedAt = nil
+            level.reset()
+            audioCapture.stop(token: capture.id) {}
+        }
+        pendingTranscriptions.removeAll()
+        transcription.cancelAll()
+        transcript.reset()
+        updateState()
+        statusMessage = "Idle"
+        logger.append("Recording cancelled.", level: .info)
+    }
+
+    private func startCapture(for capture: ActiveCapture, isRestart: Bool) {
+        let handler = Self.bufferHandler(id: capture.id, transcription: transcription, level: level)
+        audioCapture.start(
+            token: capture.id,
+            inputDeviceUID: capture.inputDeviceUID,
+            onBuffer: handler
+        ) { [weak self] result in
+            self?.handleCaptureStarted(id: capture.id, isRestart: isRestart, result: result)
+        }
+    }
+
+    private func handleCaptureStarted(id: UUID, isRestart: Bool, result: Result<AudioStreamFormat, Error>) {
+        switch result {
+        case .success(let format):
+            guard activeCapture?.id == id else { return }
+            if isRestart {
+                logger.append(
+                    "Audio input changed. Capture restarted (\(format.sampleRate) Hz, \(format.channels) ch).",
+                    level: .info
+                )
+            } else {
+                logger.append("Audio capture started (\(format.sampleRate) Hz, \(format.channels) ch).", level: .info)
+            }
+
+        case .failure(let error):
+            if activeCapture?.id == id {
+                activeCapture = nil
+                startedAt = nil
+                level.reset()
+                audioCapture.stop(token: id) {}
+                transcription.cancel(id: id)
+                updateState()
+                if isRestart {
+                    logger.append(
+                        "Audio input changed and capture could not restart: \(error.localizedDescription)",
+                        level: .error
+                    )
+                    statusMessage = "Input changed. Press the shortcut to try again."
+                    logger.append("Recording stopped because the input device changed.", level: .warning)
+                    onEnded?(.interrupted)
+                } else {
+                    statusMessage = "Failed to start recording: \(error.localizedDescription)"
+                    logger.append(statusMessage, level: .error)
+                    onEnded?(.couldNotStart(error.localizedDescription))
+                }
+            } else if pendingTranscriptions.removeValue(forKey: id) != nil {
+                transcription.cancel(id: id)
+                updateState()
+                if activeCapture == nil {
+                    statusMessage = "Failed to start recording: \(error.localizedDescription)"
+                }
+                logger.append("Failed to start recording: \(error.localizedDescription)", level: .error)
+                onEnded?(.couldNotStart(error.localizedDescription))
             }
         }
     }
 
-    func cancel() {
-        guard state != .idle else { return }
-        audioCapture.stop()
-        audioCapture.onBuffer = nil
-        transcription.cancel()
-        level.reset()
-        state = .idle
-        startedAt = nil
-        statusMessage = "Idle"
-        transcript.reset()
-        logger.append("Recording cancelled.", level: .info)
+    private func beginTranscription(for id: UUID) {
+        guard pendingTranscriptions[id] != nil else { return }
+        transcription.finish(id: id) { @Sendable [weak self] outcome in
+            self?.hopToMain {
+                self?.finalizeStop(id: id, outcome: outcome)
+            }
+        }
     }
 
-    private func finalizeStop(_ outcome: TranscriptionOutcome) {
-        guard state == .finalizing else { return }
-        state = .idle
-        startedAt = nil
+    private func finalizeStop(id: UUID, outcome: TranscriptionOutcome) {
+        guard let pending = pendingTranscriptions.removeValue(forKey: id) else { return }
+        updateState()
+
         switch outcome {
         case .success(let text, let detected):
+            transcript.reset()
             transcript.handle(text, isFinal: true)
             let finalized = transcript.effectiveText
             if finalized.isEmpty {
-                statusMessage = "No speech detected."
+                if activeCapture == nil {
+                    statusMessage = state == .finalizing ? "Transcribing..." : "No speech detected."
+                }
                 logger.append("No speech heard. Nothing pasted.", level: .warning)
                 onEnded?(.noSpeech)
             } else {
-                statusMessage = "Ready"
+                if activeCapture == nil {
+                    statusMessage = state == .finalizing ? "Transcribing..." : "Ready"
+                }
                 let result = FinalTranscript(
                     text: finalized,
-                    languageCode: detected ?? language.whisperCode,
-                    duration: recordedDuration
+                    languageCode: detected ?? pending.language.whisperCode,
+                    duration: pending.duration,
+                    appName: pending.targetAppName
                 )
                 logger.append(
                     "Transcribed \(result.wordCount) words · \(result.languageCode ?? "auto")",
@@ -180,48 +327,66 @@ final class RecordingSession: ObservableObject {
                 onEnded?(.transcript(result))
             }
         case .failure(let message):
-            statusMessage = "Transcription failed: \(message)"
-            logger.append(statusMessage, level: .error)
+            let errorMessage = "Transcription failed: \(message)"
+            if activeCapture == nil {
+                statusMessage = state == .finalizing ? "Transcribing..." : errorMessage
+            }
+            logger.append(errorMessage, level: .error)
             onEnded?(.failed(message))
         }
     }
 
     /// Capture has stopped because the input format changed. AirPods do this as soon as their
     /// microphone opens, so recording carries on in the new format.
-    private func handleAudioConfigurationChanged() {
-        guard state == .recording else {
-            logger.append("Audio input changed. Capture engine reset.", level: .warning)
-            statusMessage = "Audio input changed. Ready."
+    private func handleAudioConfigurationChanged(for id: UUID) {
+        guard var capture = activeCapture, capture.id == id else {
+            if activeCapture == nil {
+                logger.append("Audio input changed. Capture engine reset.", level: .warning)
+                if state == .idle { statusMessage = "Audio input changed. Ready." }
+            }
             return
         }
-        if captureRestarts < Self.maxCaptureRestarts {
-            captureRestarts += 1
-            do {
-                let format = try audioCapture.start()
-                logger.append(
-                    "Audio input changed. Capture restarted (\(format.sampleRate) Hz, \(format.channels) ch).",
-                    level: .info
-                )
-                return
-            } catch {
-                logger.append("Audio input changed and capture could not restart: \(error.localizedDescription)", level: .error)
-            }
+        if capture.captureRestarts < Self.maxCaptureRestarts {
+            capture.captureRestarts += 1
+            activeCapture = capture
+            startCapture(for: capture, isRestart: true)
+            return
         }
-        cancel()
+        activeCapture = nil
+        startedAt = nil
+        level.reset()
+        transcript.reset()
+        audioCapture.stop(token: capture.id) {}
+        transcription.cancel(id: capture.id)
+        updateState()
         statusMessage = "Input changed. Press the shortcut to try again."
         logger.append("Recording stopped because the input device changed.", level: .warning)
         onEnded?(.interrupted)
     }
 
-    /// Built outside the main actor: buffers arrive on the audio thread.
+    private func updateState() {
+        let next: State
+        if activeCapture != nil {
+            next = .recording
+        } else if !pendingTranscriptions.isEmpty {
+            next = .finalizing
+        } else {
+            next = .idle
+        }
+        if state != next {
+            state = next
+        }
+    }
+
+    /// Built outside the main actor: buffers arrive on the real-time audio thread.
     private nonisolated static func bufferHandler(
+        id: UUID,
         transcription: any RecordingSessionTranscription,
         level: LevelMeter
-    ) -> (AVAudioPCMBuffer) -> Void {
+    ) -> @Sendable (AVAudioPCMBuffer) -> Void {
         { buffer in
-            transcription.sendAudio(buffer: buffer)
-            let value = LevelMeter.normalizedLevel(of: buffer)
-            Task { @MainActor in level.push(value) }
+            transcription.sendAudio(buffer: buffer, for: id)
+            level.pushFromAudioThread(LevelMeter.normalizedLevel(of: buffer))
         }
     }
 
@@ -229,7 +394,9 @@ final class RecordingSession: ObservableObject {
         if Thread.isMainThread {
             MainActor.assumeIsolated { work() }
         } else {
-            Task { @MainActor in work() }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { work() }
+            }
         }
     }
 }
@@ -241,13 +408,40 @@ extension AudioCaptureController: RecordingSessionAudioCapture {}
 final class LevelMeter: ObservableObject {
     @Published private(set) var level: Float = 0
 
+    private let pending = OSAllocatedUnfairLock<(value: Float?, scheduled: Bool)>(initialState: (nil, false))
+
     func push(_ value: Float) {
         // Fast attack, slower release, like a VU meter.
         let factor: Float = value > level ? 0.6 : 0.15
         level += (value - level) * factor
     }
 
+    /// Coalesces audio-thread updates without allocating a Swift Task per audio buffer.
+    nonisolated func pushFromAudioThread(_ value: Float) {
+        let shouldSchedule = pending.withLock { state -> Bool in
+            state.value = value
+            guard !state.scheduled else { return false }
+            state.scheduled = true
+            return true
+        }
+        guard shouldSchedule else { return }
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated { self?.drainPending() }
+        }
+    }
+
+    private func drainPending() {
+        let value = pending.withLock { state -> Float? in
+            state.scheduled = false
+            let latest = state.value
+            state.value = nil
+            return latest
+        }
+        if let value { push(value) }
+    }
+
     func reset() {
+        pending.withLock { $0.value = nil }
         level = 0
     }
 

@@ -44,7 +44,28 @@ enum AudioInputDevices {
     }
 
     static func deviceID(forUID uid: String) -> AudioDeviceID? {
-        all().first { $0.uid == uid }?.deviceID
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var cfUID: CFString = uid as CFString
+        var deviceID = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = withUnsafePointer(to: &cfUID) { qualifier in
+            AudioObjectGetPropertyData(
+                AudioObjectID(kAudioObjectSystemObject),
+                &address,
+                UInt32(MemoryLayout<CFString>.size),
+                qualifier,
+                &size,
+                &deviceID
+            )
+        }
+        if status == noErr, deviceID != kAudioObjectUnknown, inputChannelCount(deviceID) > 0 {
+            return deviceID
+        }
+        return all().first { $0.uid == uid }?.deviceID
     }
 
     static func select(_ deviceID: AudioDeviceID, on inputNode: AVAudioInputNode) {
@@ -153,8 +174,7 @@ final class MicrophoneMonitor: ObservableObject {
     /// Built outside the main actor: the tap runs on a real-time audio thread.
     private nonisolated static func tapHandler(level: LevelMeter) -> AVAudioNodeTapBlock {
         { buffer, _ in
-            let value = LevelMeter.normalizedLevel(of: buffer)
-            Task { @MainActor in level.push(value) }
+            level.pushFromAudioThread(LevelMeter.normalizedLevel(of: buffer))
         }
     }
 

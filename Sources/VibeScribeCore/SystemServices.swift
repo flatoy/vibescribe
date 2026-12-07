@@ -8,10 +8,23 @@ enum Sounds {
     }
 
     @MainActor
+    private static var cached: [Cue: NSSound] = [:]
+
+    @MainActor
     static func play(_ cue: Cue) {
-        let name = cue == .start ? "Tink" : "Pop"
-        guard let sound = NSSound(named: NSSound.Name(name)) else { return }
-        sound.volume = 0.35
+        let sound: NSSound
+        if let existing = cached[cue] {
+            sound = existing
+        } else {
+            let name = cue == .start ? "Tink" : "Pop"
+            guard let loaded = NSSound(named: NSSound.Name(name)) else { return }
+            loaded.volume = 0.35
+            cached[cue] = loaded
+            sound = loaded
+        }
+        if sound.isPlaying {
+            sound.stop()
+        }
         sound.play()
     }
 }

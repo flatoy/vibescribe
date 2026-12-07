@@ -218,4 +218,74 @@ func runHotkeyCoordinatorTests(_ t: TestHarness) {
         s.advance(by: 0.05)
         t.expectEqual(intents(), [.openLanguagePicker, .startRecording])
     }
+
+    t.run("hands-free second tap stops immediately so a quick next tap starts a new recording") {
+        let (c, _, intents) = makeCoordinator()
+        c.primaryDown(at: 0.0)
+        c.primaryUp(at: 0.04)
+        t.expectEqual(intents(), [.startRecording, .handsFree])
+
+        c.primaryDown(at: 2.0)
+        c.primaryUp(at: 2.05)
+        // Stopped immediately without waiting for stopDelay.
+        t.expectEqual(intents(), [.startRecording, .handsFree, .stopRecording])
+        t.expect(!c.isRecording)
+
+        // Immediate follow-up tap starts a brand-new recording.
+        c.primaryDown(at: 2.10)
+        c.primaryUp(at: 2.14)
+        t.expectEqual(intents(), [.startRecording, .handsFree, .stopRecording, .startRecording, .handsFree])
+    }
+
+    t.run("synchronous start rejection on fast tap does not latch hands-free") {
+        let scheduler = ManualHotkeyScheduler()
+        let coordinator = HotkeyCoordinator(scheduler: scheduler)
+        var intents: [HotkeyIntent] = []
+        coordinator.onIntent = { intent in
+            intents.append(intent)
+            if intent == .startRecording {
+                coordinator.reset()
+            }
+        }
+        coordinator.primaryDown(at: 0.0)
+        coordinator.primaryUp(at: 0.03)
+        t.expectEqual(intents, [.startRecording])
+        t.expect(!coordinator.isRecording)
+    }
+
+    t.run("pressing another key while holding modifier suppresses chord without latching") {
+        let (c, s, intents) = makeCoordinator()
+        // Case 1: chord pressed during debounce (e.g. Option+Backspace within 30ms).
+        c.primaryDown(at: 0.0)
+        c.otherKeyPressed(at: 0.03)
+        c.primaryUp(at: 0.08)
+        s.advance(by: 1.0)
+        t.expectEqual(intents(), [])
+
+        // Case 2: chord pressed shortly after debounce fired (within tapThreshold).
+        c.primaryDown(at: 2.0)
+        s.advance(by: 0.05)
+        t.expectEqual(intents(), [.startRecording])
+        c.otherKeyPressed(at: 2.08)
+        c.primaryUp(at: 2.12)
+        s.advance(by: 1.0)
+        t.expectEqual(intents(), [.startRecording, .suppressRecording])
+        t.expect(!c.isRecording)
+
+        // Next clean tap still works normally.
+        c.primaryDown(at: 3.0)
+        c.primaryUp(at: 3.04)
+        t.expectEqual(intents(), [.startRecording, .suppressRecording, .startRecording, .handsFree])
+    }
+
+    t.run("stray key bump during a long push-to-talk hold does not discard the recording") {
+        let (c, s, intents) = makeCoordinator()
+        c.primaryDown(at: 0.0)
+        s.advance(by: 0.05)
+        c.otherKeyPressed(at: 1.5)
+        t.expect(c.isRecording)
+        c.primaryUp(at: 2.0)
+        s.advance(by: 0.2)
+        t.expectEqual(intents(), [.startRecording, .stopRecording])
+    }
 }

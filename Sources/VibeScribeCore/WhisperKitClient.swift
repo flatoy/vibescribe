@@ -69,24 +69,28 @@ enum WhisperModelLocator {
 }
 
 private final class AudioRecording {
-    let id = UUID()
+    let id: UUID
     let language: WhisperLanguage
     var segments: [AudioSegment] = []
     var error: String?
 
-    init(language: WhisperLanguage) {
+    init(id: UUID, language: WhisperLanguage) {
+        self.id = id
         self.language = language
     }
 }
 
-/// Collects a recording and transcribes it with the installed speech model.
+/// Collects recordings and transcribes them with the installed speech model.
+/// Supports pipelined recordings: starting a new recording does not cancel earlier
+/// recordings that are still finishing transcription in the background.
 final class WhisperKitClient: RecordingSessionTranscription, @unchecked Sendable {
     private var engine: (any SpeechEngine)?
     private var vocabulary = ""
     private let lock = NSLock()
-    private var recording: AudioRecording?
-    private var activeID: UUID?
-    private var transcriptionTask: Task<Void, Never>?
+    private var recordings: [UUID: AudioRecording] = [:]
+    private var activeTaskIDs: Set<UUID> = []
+    private var tasks: [UUID: Task<Void, Never>] = [:]
+    private var latestRecordingID: UUID?
 
     init() {}
 
@@ -97,29 +101,29 @@ final class WhisperKitClient: RecordingSessionTranscription, @unchecked Sendable
 
     /// Names and jargon to prompt the decoder with, comma separated.
     func setVocabulary(_ words: String) {
-        lock.lock()
-        vocabulary = words
-        lock.unlock()
+        lock.withLock { vocabulary = words }
     }
 
+    func start(id: UUID, language: WhisperLanguage) throws {
+        try lock.withLock {
+            guard engine != nil else { throw WhisperModelError.notReady }
+            recordings[id] = AudioRecording(id: id, language: language)
+            latestRecordingID = id
+        }
+    }
+
+    /// Single-session convenience for tests and benchmarks.
     func start(language: WhisperLanguage) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        guard engine != nil else { throw WhisperModelError.notReady }
-        transcriptionTask?.cancel()
-        transcriptionTask = nil
-        let recording = AudioRecording(language: language)
-        self.recording = recording
-        activeID = recording.id
+        try start(id: UUID(), language: language)
     }
 
-    func sendAudio(buffer: AVAudioPCMBuffer) {
+    func sendAudio(buffer: AVAudioPCMBuffer, for id: UUID) {
         let sampleRate = buffer.format.sampleRate
         let samples = AudioBufferConverter.monoSamples(from: buffer)
 
         lock.lock()
         defer { lock.unlock() }
-        guard let recording else { return }
+        guard let recording = recordings[id] else { return }
         guard let samples else {
             recording.error = "The microphone supplied an unsupported audio format."
             return
@@ -128,29 +132,38 @@ final class WhisperKitClient: RecordingSessionTranscription, @unchecked Sendable
         recording.segments.append(samples, sampleRate: sampleRate)
     }
 
-    func finish(onFinished: @Sendable @escaping (TranscriptionOutcome) -> Void) {
-        lock.lock()
-        let recording = self.recording
-        self.recording = nil
-        let engine = self.engine
-        let vocabulary = self.vocabulary
-        lock.unlock()
+    /// Single-session convenience for tests and benchmarks.
+    func sendAudio(buffer: AVAudioPCMBuffer) {
+        guard let id = lock.withLock({ latestRecordingID }) else { return }
+        sendAudio(buffer: buffer, for: id)
+    }
 
-        guard let recording, let engine else {
+    func finish(id: UUID, onFinished: @Sendable @escaping (TranscriptionOutcome) -> Void) {
+        let setup: (recording: AudioRecording?, engine: (any SpeechEngine)?, vocabulary: String) = lock.withLock {
+            let recording = recordings.removeValue(forKey: id)
+            let engine = self.engine
+            let vocabulary = self.vocabulary
+            if recording != nil, engine != nil, recording?.error == nil {
+                activeTaskIDs.insert(id)
+            }
+            return (recording, engine, vocabulary)
+        }
+
+        guard let recording = setup.recording, let engine = setup.engine else {
             onFinished(.failure(WhisperModelError.missing.localizedDescription))
             return
         }
         if let error = recording.error {
-            complete(id: recording.id, outcome: .failure(error), onFinished: onFinished)
+            onFinished(.failure(error))
             return
         }
         let segments = recording.segments.filter { !$0.samples.isEmpty }
         guard !segments.isEmpty else {
-            complete(id: recording.id, outcome: .success(""), onFinished: onFinished)
+            complete(id: id, outcome: .success(""), onFinished: onFinished)
             return
         }
         let language = recording.language
-        let id = recording.id
+        let vocabulary = setup.vocabulary
 
         let task = Task { [weak self] in
             do {
@@ -166,21 +179,48 @@ final class WhisperKitClient: RecordingSessionTranscription, @unchecked Sendable
         }
 
         lock.lock()
-        if activeID == id {
-            transcriptionTask = task
+        if activeTaskIDs.contains(id) {
+            tasks[id] = task
         } else {
             task.cancel()
         }
         lock.unlock()
     }
 
+    /// Single-session convenience for tests and benchmarks.
+    func finish(onFinished: @Sendable @escaping (TranscriptionOutcome) -> Void) {
+        guard let id = lock.withLock({ latestRecordingID }) else {
+            onFinished(.failure(WhisperModelError.missing.localizedDescription))
+            return
+        }
+        finish(id: id, onFinished: onFinished)
+    }
+
+    func cancel(id: UUID) {
+        let task: Task<Void, Never>? = lock.withLock {
+            recordings.removeValue(forKey: id)
+            activeTaskIDs.remove(id)
+            return tasks.removeValue(forKey: id)
+        }
+        task?.cancel()
+    }
+
+    func cancelAll() {
+        let allTasks: [Task<Void, Never>] = lock.withLock {
+            recordings.removeAll()
+            activeTaskIDs.removeAll()
+            latestRecordingID = nil
+            let current = Array(tasks.values)
+            tasks.removeAll()
+            return current
+        }
+        for task in allTasks {
+            task.cancel()
+        }
+    }
+
     func cancel() {
-        lock.lock()
-        recording = nil
-        activeID = nil
-        transcriptionTask?.cancel()
-        transcriptionTask = nil
-        lock.unlock()
+        cancelAll()
     }
 
     private func complete(
@@ -188,14 +228,11 @@ final class WhisperKitClient: RecordingSessionTranscription, @unchecked Sendable
         outcome: TranscriptionOutcome,
         onFinished: @Sendable (TranscriptionOutcome) -> Void
     ) {
-        lock.lock()
-        let current = activeID == id
-        if current {
-            activeID = nil
-            transcriptionTask = nil
+        let active: Bool = lock.withLock {
+            tasks.removeValue(forKey: id)
+            return activeTaskIDs.remove(id) != nil
         }
-        lock.unlock()
-        guard current else { return }
+        guard active else { return }
         onFinished(outcome)
     }
 }
