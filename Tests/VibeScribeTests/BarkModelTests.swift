@@ -62,9 +62,23 @@ func runBarkModelSmoke(_ t: TestHarness, modelFolder: String, audioPaths: [Strin
         t.run("Bark needs macOS 15") {}
         return
     }
+    let folder = URL(fileURLWithPath: modelFolder, isDirectory: true)
+    t.run("Bark loads its decoder weights in under two seconds") {
+        let started = ContinuousClock.now
+        let weights = try NumpyArchive(contentsOf: folder.appendingPathComponent("decoder.npz"))
+        let vocabulary = try JSONDecoder().decode(
+            BarkVocabulary.self,
+            from: Data(contentsOf: folder.appendingPathComponent("vocab.json"))
+        )
+        _ = try BarkDecoder(weights: weights, vocabulary: vocabulary)
+        let elapsed = started.duration(to: .now)
+        guard elapsed < .seconds(2) else {
+            throw TestFailure(message: "Loading decoder weights took \(elapsed)")
+        }
+    }
     do {
         let startedAt = ProcessInfo.processInfo.systemUptime
-        let engine = BarkEngine(modelFolder: URL(fileURLWithPath: modelFolder, isDirectory: true))
+        let engine = BarkEngine(modelFolder: folder)
         try await engine.prepare()
         print("  Model loaded in \(String(format: "%.1f", ProcessInfo.processInfo.systemUptime - startedAt))s")
         for path in audioPaths {

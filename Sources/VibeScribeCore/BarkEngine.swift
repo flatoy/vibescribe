@@ -313,8 +313,13 @@ struct BarkDecoder {
                 let scales = try weights.array(name + ".s")
                 guard quantized.shape == [rows, columns], scales.shape == [rows] else { throw BarkEngineError.badWeights(name) }
                 var scaled = quantized.values
-                for row in 0..<rows {
-                    vDSP.multiply(scales.values[row], scaled[row * columns ..< (row + 1) * columns], result: &scaled[row * columns ..< (row + 1) * columns])
+                scaled.withUnsafeMutableBufferPointer { buffer in
+                    // Slicing the array on both sides copies all its weights for each row.
+                    for row in 0..<rows {
+                        let start = row * columns
+                        var rowWeights = UnsafeMutableBufferPointer(rebasing: buffer[start ..< start + columns])
+                        vDSP.multiply(scales.values[row], rowWeights, result: &rowWeights)
+                    }
                 }
                 values = scaled
             } else {
