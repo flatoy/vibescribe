@@ -13,8 +13,13 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "VibeScribeAudioTrap",
+            publicHeadersPath: "include"
+        ),
+        .target(
             name: "VibeScribeCore",
             dependencies: [
+                "VibeScribeAudioTrap",
                 .product(name: "WhisperKit", package: "argmax-oss-swift"),
             ]
         ),

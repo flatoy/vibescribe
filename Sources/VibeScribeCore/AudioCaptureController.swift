@@ -32,6 +32,7 @@ final class AudioCaptureController: NSObject, @unchecked Sendable {
     }
 
     static let maxInPlaceRestarts = 3
+    static let maxTapInstallAttempts = 3
 
     private let queue = DispatchQueue(label: "VibeScribe.AudioCapture", qos: .userInteractive)
     private let stateLock = NSLock()
@@ -115,18 +116,18 @@ final class AudioCaptureController: NSObject, @unchecked Sendable {
         }
         resetEngine()
 
-        let inputNode = engine.inputNode
-        if let uid = inputDeviceUID, let deviceID = AudioInputDevices.deviceID(forUID: uid) {
-            AudioInputDevices.select(deviceID, on: inputNode)
-        }
-        let format = inputNode.outputFormat(forBus: 0)
-        // installTap raises an exception for an empty format, which is what an unplugged microphone reports.
-        guard format.sampleRate > 0, format.channelCount > 0 else {
+        let inputNode = selectInputNode(deviceUID: inputDeviceUID)
+        // An unplugged microphone reports an empty format; avoid calling installTap with it.
+        guard let initialFormat = AudioInputDevices.tapFormat(for: inputNode) else {
             resetEngine()
             throw AudioCaptureError.noInput
         }
 
-        installTap(on: inputNode, format: format, onBuffer: onBuffer)
+        let format = try installTapWithRetry(
+            initialFormat: initialFormat,
+            inputDeviceUID: inputDeviceUID,
+            onBuffer: onBuffer
+        )
 
         engine.prepare()
         do {
@@ -140,18 +141,64 @@ final class AudioCaptureController: NSObject, @unchecked Sendable {
         activeToken = token
         activeBufferHandler = onBuffer
         tapFormat = format
-        hardwareFormat = inputNode.inputFormat(forBus: 0)
+        hardwareFormat = engine.inputNode.inputFormat(forBus: 0)
         inPlaceRestarts = 0
 
         return AudioStreamFormat(sampleRate: Int(format.sampleRate), channels: Int(format.channelCount))
+    }
+
+    private func selectInputNode(deviceUID: String?) -> AVAudioInputNode {
+        let inputNode = engine.inputNode
+        if let uid = deviceUID, let deviceID = AudioInputDevices.deviceID(forUID: uid) {
+            AudioInputDevices.select(deviceID, on: inputNode)
+        }
+        return inputNode
+    }
+
+    /// Bluetooth headsets often switch from 48 kHz A2DP to 16/24 kHz HFP while the tap is being
+    /// installed, causing `installTap` to fail with a format mismatch against the new hardware
+    /// format. Re-reading the hardware format and retrying lets capture start on the first press.
+    private func installTapWithRetry(
+        initialFormat: AVAudioFormat,
+        inputDeviceUID: String?,
+        onBuffer: @escaping @Sendable (AVAudioPCMBuffer) -> Void
+    ) throws -> AVAudioFormat {
+        var format = initialFormat
+        var lastError: Error?
+        for attempt in 0..<Self.maxTapInstallAttempts {
+            let inputNode = engine.inputNode
+            do {
+                try installTap(on: inputNode, format: format, onBuffer: onBuffer)
+                return format
+            } catch {
+                lastError = error
+                inputNode.removeTap(onBus: 0)
+                guard attempt + 1 < Self.maxTapInstallAttempts else { break }
+                if attempt == 0,
+                   let refreshed = AudioInputDevices.tapFormat(for: inputNode),
+                   refreshed.sampleRate != format.sampleRate || refreshed.channelCount != format.channelCount {
+                    format = refreshed
+                    continue
+                }
+                resetEngine()
+                let rebuiltNode = selectInputNode(deviceUID: inputDeviceUID)
+                guard let rebuiltFormat = AudioInputDevices.tapFormat(for: rebuiltNode) else {
+                    resetEngine()
+                    throw AudioCaptureError.noInput
+                }
+                format = rebuiltFormat
+            }
+        }
+        resetEngine()
+        throw lastError ?? AudioCaptureError.noInput
     }
 
     private func installTap(
         on inputNode: AVAudioInputNode,
         format: AVAudioFormat,
         onBuffer: @escaping @Sendable (AVAudioPCMBuffer) -> Void
-    ) {
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+    ) throws {
+        try AudioInputDevices.installTap(on: inputNode, format: format) { buffer, _ in
             onBuffer(buffer)
         }
     }
@@ -243,12 +290,13 @@ final class AudioCaptureController: NSObject, @unchecked Sendable {
     ) -> Bool {
         let inputNode = engine.inputNode
         inputNode.removeTap(onBus: 0)
-        installTap(on: inputNode, format: format, onBuffer: onBuffer)
-        engine.prepare()
         do {
+            try installTap(on: inputNode, format: format, onBuffer: onBuffer)
+            engine.prepare()
             try engine.start()
             return true
         } catch {
+            inputNode.removeTap(onBus: 0)
             return false
         }
     }

@@ -496,6 +496,48 @@ func runRecordingSessionTests(_ t: TestHarness) {
         t.expectEqual(ends.count, 1)
     }
 
+    t.run("tapFormat prefers hardware input format over a stale output format") {
+        let hw = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1)!
+        let staleOut = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+        let chosen = AudioInputDevices.tapFormat(inputFormat: hw, outputFormat: staleOut)
+        t.expectEqual(chosen?.sampleRate, 24_000)
+        t.expectEqual(chosen?.channelCount, 1)
+    }
+
+    t.run("tapFormat converts non-float hardware input format to Float32") {
+        let int16 = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)!
+        let out = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+        let chosen = AudioInputDevices.tapFormat(inputFormat: int16, outputFormat: out)
+        t.expectEqual(chosen?.sampleRate, 16_000)
+        t.expectEqual(chosen?.channelCount, 1)
+        t.expectEqual(chosen?.commonFormat, .pcmFormatFloat32)
+    }
+
+    t.run("tapFormat falls back to output format or nil when hardware format is empty") {
+        var emptyDesc = AudioStreamBasicDescription()
+        let empty = AVAudioFormat(streamDescription: &emptyDesc)!
+        let out = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+        t.expectEqual(AudioInputDevices.tapFormat(inputFormat: empty, outputFormat: out)?.sampleRate, 48_000)
+        t.expect(AudioInputDevices.tapFormat(inputFormat: empty, outputFormat: empty) == nil)
+    }
+
+    t.run("installTap throws a catchable error instead of crashing on a format mismatch") {
+        let engine = AVAudioEngine()
+        let input = engine.inputNode
+        let hw = input.inputFormat(forBus: 0)
+        guard hw.sampleRate > 0, hw.channelCount > 0 else { return }
+        let wrongRate: Double = hw.sampleRate == 24_000 ? 48_000 : 24_000
+        let wrongFormat = AVAudioFormat(standardFormatWithSampleRate: wrongRate, channels: hw.channelCount)!
+        var threw = false
+        do {
+            try AudioInputDevices.installTap(on: input, format: wrongFormat) { _, _ in }
+        } catch {
+            threw = true
+        }
+        input.removeTap(onBus: 0)
+        t.expect(threw)
+    }
+
     t.run("stop waits for audio capture to flush before starting transcription") {
         let (session, audio, transcription, _, _) = makeSession()
         audio.deferStop = true

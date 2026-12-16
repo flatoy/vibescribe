@@ -3,6 +3,7 @@ import AVFoundation
 import Combine
 import CoreAudio
 import Foundation
+import VibeScribeAudioTrap
 
 struct AudioInputDevice: Identifiable, Hashable, Sendable {
     let uid: String
@@ -79,6 +80,55 @@ enum AudioInputDevices {
             &id,
             UInt32(MemoryLayout<AudioDeviceID>.size)
         )
+    }
+
+    static func tapFormat(for inputNode: AVAudioInputNode) -> AVAudioFormat? {
+        tapFormat(
+            inputFormat: inputNode.inputFormat(forBus: 0),
+            outputFormat: inputNode.outputFormat(forBus: 0)
+        )
+    }
+
+    /// Prefers the hardware input format so a stale `outputFormat` (for example after switching
+    /// to a Bluetooth headset that drops from 48 kHz to 24 kHz) does not fail tap installation.
+    static func tapFormat(inputFormat: AVAudioFormat, outputFormat: AVAudioFormat) -> AVAudioFormat? {
+        if inputFormat.sampleRate > 0, inputFormat.channelCount > 0 {
+            if inputFormat.commonFormat == .pcmFormatFloat32 {
+                return inputFormat
+            }
+            if let standard = AVAudioFormat(
+                standardFormatWithSampleRate: inputFormat.sampleRate,
+                channels: inputFormat.channelCount
+            ) {
+                return standard
+            }
+            if let layout = inputFormat.channelLayout {
+                return AVAudioFormat(
+                    commonFormat: .pcmFormatFloat32,
+                    sampleRate: inputFormat.sampleRate,
+                    interleaved: false,
+                    channelLayout: layout
+                )
+            }
+            return inputFormat
+        }
+        if outputFormat.sampleRate > 0, outputFormat.channelCount > 0 {
+            return outputFormat
+        }
+        return nil
+    }
+
+    static func installTap(
+        on node: AVAudioNode,
+        bus: AVAudioNodeBus = 0,
+        bufferSize: AVAudioFrameCount = 1024,
+        format: AVAudioFormat?,
+        block: @escaping AVAudioNodeTapBlock
+    ) throws {
+        var error: NSError?
+        guard VSInstallAudioTap(node, UInt(bus), bufferSize, format, block, &error) else {
+            throw error ?? AudioCaptureError.noInput
+        }
     }
 
     private static func device(for id: AudioDeviceID) -> AudioInputDevice? {
@@ -159,10 +209,17 @@ final class MicrophoneMonitor: ObservableObject {
         if let uid, let id = AudioInputDevices.deviceID(forUID: uid) {
             AudioInputDevices.select(id, on: input)
         }
-        let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0 else { return }
-        input.installTap(onBus: 0, bufferSize: 1024, format: format, block: Self.tapHandler(level: level))
+        guard var format = AudioInputDevices.tapFormat(for: input) else { return }
+        let block = Self.tapHandler(level: level)
         do {
+            do {
+                try AudioInputDevices.installTap(on: input, format: format, block: block)
+            } catch {
+                input.removeTap(onBus: 0)
+                guard let refreshed = AudioInputDevices.tapFormat(for: input) else { return }
+                format = refreshed
+                try AudioInputDevices.installTap(on: input, format: format, block: block)
+            }
             try engine.start()
             self.engine = engine
             monitoredUID = .some(uid)
