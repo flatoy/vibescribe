@@ -14,6 +14,8 @@ final class PermissionHelperController {
     /// The System Settings main window, so sheets and password prompts don't pull the card around.
     private var trackedWindow: Int?
 
+    private var isDragging = false
+
     private static let settingsBundleID = "com.apple.systempreferences"
     private static let margin: CGFloat = 12
 
@@ -56,6 +58,8 @@ final class PermissionHelperController {
         if sawSettingsWindow, !settingsRunning { return close() }
         if !sawSettingsWindow, Date().timeIntervalSince(startedAt) > 30 { return close() }
 
+        guard !isDragging else { return }
+
         // Only show while System Settings is in front: not over other apps or the password prompt.
         let settingsInFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Self.settingsBundleID
         guard settingsInFront, let window = settingsMainWindow() else {
@@ -74,11 +78,18 @@ final class PermissionHelperController {
         switch kind {
         case .inputMonitoring: return permissions.inputMonitoring.isGranted
         case .accessibility: return permissions.accessibility.isGranted
+        case .screenRecording: return permissions.screenRecording.isGranted
         }
     }
 
     private func makePanel(_ kind: PermissionHelperKind) -> NSPanel {
-        let view = PermissionHelperView(kind: kind, appURL: Bundle.main.bundleURL) { [weak self] in self?.close() }
+        let view = PermissionHelperView(
+            kind: kind,
+            appURL: Bundle.main.bundleURL,
+            onDragStateChanged: { [weak self] dragging in self?.isDragging = dragging },
+            onRelaunch: { AppRelaunch.relaunch() },
+            onClose: { [weak self] in self?.close() }
+        )
         let hosting = NSHostingView(rootView: view)
         let panel = NSPanel(
             contentRect: NSRect(origin: .zero, size: PermissionHelperView.size),

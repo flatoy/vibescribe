@@ -90,12 +90,13 @@ struct GeneralPage: View {
 
             SettingsSection(
                 title: "Permissions",
-                footer: "All four permissions keep dictation, pasting, and terminal/window context working smoothly. Everything stays on this Mac."
+                footer: "All four permissions keep dictation, pasting, and terminal/window context working smoothly. Input Monitoring and Screen Recording take effect after relaunching VibeScribe. Everything stays on this Mac."
             ) {
                 permissionRow(
                     title: "Microphone",
                     detail: "Required to record your voice.",
                     status: permissions.microphone,
+                    needsRelaunch: false,
                     action: { permissions.requestMicrophone() }
                 )
                 RowDivider()
@@ -103,6 +104,7 @@ struct GeneralPage: View {
                     title: "Input Monitoring",
                     detail: "Required so your dictation shortcut works in every app.",
                     status: permissions.inputMonitoring,
+                    needsRelaunch: true,
                     action: { permissions.requestInputMonitoring() }
                 )
                 RowDivider()
@@ -110,6 +112,7 @@ struct GeneralPage: View {
                     title: "Accessibility",
                     detail: "Required to paste into the active app and read standard window text.",
                     status: permissions.accessibility,
+                    needsRelaunch: false,
                     action: { permissions.requestAccessibility() }
                 )
                 RowDivider()
@@ -117,6 +120,7 @@ struct GeneralPage: View {
                     title: "Screen Recording",
                     detail: "Needed to read terminal and GPU apps (like Alacritty) via on-device OCR for cleanup and vocabulary.",
                     status: permissions.screenRecording,
+                    needsRelaunch: true,
                     action: { permissions.requestScreenRecording() }
                 )
             }
@@ -139,6 +143,7 @@ struct GeneralPage: View {
         title: String,
         detail: String,
         status: PermissionStatus,
+        needsRelaunch: Bool,
         action: @escaping () -> Void
     ) -> some View {
         SettingsRow(title: title, detail: detail) {
@@ -148,8 +153,15 @@ struct GeneralPage: View {
                     .foregroundStyle(Theme.ok)
                     .fixedSize()
             } else {
-                Button("Allow…", action: action)
-                    .buttonStyle(.spectrum(.primary))
+                HStack(spacing: 6) {
+                    if needsRelaunch {
+                        Button("Relaunch") { AppRelaunch.relaunch() }
+                            .buttonStyle(.spectrumGhost)
+                            .help("Relaunch VibeScribe if you already allowed \(title) in System Settings")
+                    }
+                    Button("Allow…", action: action)
+                        .buttonStyle(.spectrum(.primary))
+                }
             }
         }
     }

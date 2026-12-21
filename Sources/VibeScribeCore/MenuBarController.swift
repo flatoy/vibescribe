@@ -100,6 +100,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     // MARK: Menu
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        context.permissions.refresh()
         menu.removeAllItems()
         let phase = context.status.phase
         if case .settingUp = phase {
@@ -142,6 +143,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
                 }
             }
             menu.addItem(fix)
+            if issue == .shortcutBlocked {
+                menu.addItem(item("Already allowed? Relaunch VibeScribe") {
+                    AppRelaunch.relaunch()
+                })
+            }
         }
         if let last = context.history.last {
             menu.addItem(hostingItem(MenuLastTranscript(entry: last) { [weak self] in

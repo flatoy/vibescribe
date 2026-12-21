@@ -21,7 +21,7 @@ enum AppIssue: Equatable, Sendable {
         case .microphoneOff:
             return "VibeScribe can’t hear you until the microphone is allowed."
         case .shortcutBlocked:
-            return "Allow Input Monitoring so the shortcut works in other apps."
+            return "Allow Input Monitoring in System Settings, then relaunch VibeScribe."
         case .pastingOff:
             return "Accessibility permission is off, often after an app update. Transcripts are copied instead."
         case .modelFailed(let message):

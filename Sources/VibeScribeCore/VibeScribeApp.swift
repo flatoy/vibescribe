@@ -101,7 +101,8 @@ public final class VibeScribeApp: NSObject, NSApplicationDelegate {
             switch pane {
             case .inputMonitoring: self?.permissionHelper.show(.inputMonitoring)
             case .accessibility: self?.permissionHelper.show(.accessibility)
-            case .microphone, .screenRecording, .storage: break
+            case .screenRecording: self?.permissionHelper.show(.screenRecording)
+            case .microphone, .storage: break
             }
         }
         settingsWindowController.onVisibilityChanged = { [weak self] in self?.updateActivationPolicy() }

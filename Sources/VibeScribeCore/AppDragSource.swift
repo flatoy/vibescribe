@@ -5,21 +5,25 @@ import SwiftUI
 /// privacy lists in System Settings accept. Starts on the first click, even in an inactive panel.
 struct AppDragSource: NSViewRepresentable {
     var url: URL
+    var onDragStateChanged: ((Bool) -> Void)?
 
     func makeNSView(context: Context) -> DragView {
-        DragView(url: url)
+        DragView(url: url, onDragStateChanged: onDragStateChanged)
     }
 
     func updateNSView(_ view: DragView, context: Context) {
         view.url = url
+        view.onDragStateChanged = onDragStateChanged
     }
 
     final class DragView: NSView, NSDraggingSource {
         var url: URL
+        var onDragStateChanged: ((Bool) -> Void)?
         private var mouseDownEvent: NSEvent?
 
-        init(url: URL) {
+        init(url: URL, onDragStateChanged: ((Bool) -> Void)?) {
             self.url = url
+            self.onDragStateChanged = onDragStateChanged
             super.init(frame: .zero)
         }
 
@@ -43,19 +47,27 @@ struct AppDragSource: NSViewRepresentable {
             guard distance > 3 else { return }
             mouseDownEvent = nil
 
-            let item = NSDraggingItem(pasteboardWriter: url as NSURL)
-            let icon = NSWorkspace.shared.icon(forFile: url.path)
+            let resolvedURL = url.standardizedFileURL
+            let pasteboardItem = NSPasteboardItem()
+            pasteboardItem.setString(resolvedURL.absoluteString, forType: .fileURL)
+            let item = NSDraggingItem(pasteboardWriter: pasteboardItem)
+            let icon = NSWorkspace.shared.icon(forFile: resolvedURL.path)
             let size = NSSize(width: 48, height: 48)
             let point = convert(start.locationInWindow, from: nil)
             item.setDraggingFrame(
                 NSRect(x: point.x - size.width / 2, y: point.y - size.height / 2, width: size.width, height: size.height),
                 contents: icon
             )
+            onDragStateChanged?(true)
             beginDraggingSession(with: [item], event: start, source: self)
         }
 
         func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
             context == .outsideApplication ? [.copy, .link, .generic] : []
+        }
+
+        func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+            onDragStateChanged?(false)
         }
     }
 }

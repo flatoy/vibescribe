@@ -96,6 +96,28 @@ enum SystemSettings {
     }
 }
 
+enum AppRelaunch {
+    /// Launches a fresh copy of the current `.app` bundle after this process exits,
+    /// so macOS picks up newly granted Input Monitoring or Screen Recording permissions.
+    @MainActor
+    static func relaunch() {
+        let bundleURL = Bundle.main.bundleURL
+        guard bundleURL.pathExtension == "app" else { return }
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let path = bundleURL.path
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/sh")
+        task.arguments = [
+            "-c",
+            "while kill -0 \(pid) 2>/dev/null; do sleep 0.1; done; open -n \"$1\"",
+            "--",
+            path,
+        ]
+        try? task.run()
+        NSApp.terminate(nil)
+    }
+}
+
 enum AppInfo {
     static var version: String {
         let info = Bundle.main.infoDictionary
