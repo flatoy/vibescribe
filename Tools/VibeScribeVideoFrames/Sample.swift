@@ -117,10 +117,14 @@ struct FilmContext {
         })
         let microphones = MicrophoneMonitor()
         microphones.level.simulate(0.52)
+        let tempVocabURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibescribe-video-\(UUID().uuidString).json")
+        let vocabulary = VocabularyStore(fileURL: tempVocabURL, initialManualTerms: preferences.vocabularyWords)
         context = AppContext(
             preferences: preferences,
             permissions: permissions,
             models: models,
+            vocabulary: vocabulary,
             history: history,
             logger: logger,
             status: AppStatus(simulated: .ready),

@@ -79,6 +79,11 @@ final class Preferences: ObservableObject {
         static let speechModel = "VibeScribe.SpeechModel"
         static let compileSpeed = "VibeScribe.CompileSpeed"
         static let modelLayout = "VibeScribe.ModelLayout"
+        static let cleanupEnabled = "VibeScribe.CleanupEnabled"
+        static let cleanupModel = "VibeScribe.CleanupModel"
+        static let useScreenContext = "VibeScribe.UseScreenContext"
+        static let autoDiscoverVocabulary = "VibeScribe.AutoDiscoverVocabulary"
+        static let autoApproveVocabulary = "VibeScribe.AutoApproveVocabulary"
     }
 
     private let defaults: UserDefaults
@@ -129,6 +134,21 @@ final class Preferences: ObservableObject {
     @Published var speechModel: SpeechModelID {
         didSet { defaults.set(speechModel.rawValue, forKey: Key.speechModel) }
     }
+    @Published var cleanupEnabled: Bool {
+        didSet { defaults.set(cleanupEnabled, forKey: Key.cleanupEnabled) }
+    }
+    @Published var cleanupModel: CleanupModelID {
+        didSet { defaults.set(cleanupModel.rawValue, forKey: Key.cleanupModel) }
+    }
+    @Published var useScreenContext: Bool {
+        didSet { defaults.set(useScreenContext, forKey: Key.useScreenContext) }
+    }
+    @Published var autoDiscoverVocabulary: Bool {
+        didSet { defaults.set(autoDiscoverVocabulary, forKey: Key.autoDiscoverVocabulary) }
+    }
+    @Published var autoApproveVocabulary: Bool {
+        didSet { defaults.set(autoApproveVocabulary, forKey: Key.autoApproveVocabulary) }
+    }
     /// How long this Mac takes to compile a speech model, relative to an M4 Pro. Scales compile estimates.
     var compileSpeed: Double {
         get { defaults.object(forKey: Key.compileSpeed) as? Double ?? 1 }
@@ -165,6 +185,11 @@ final class Preferences: ObservableObject {
         historyRetention = defaults.string(forKey: Key.retention).flatMap(HistoryRetention.init(rawValue:)) ?? .month
         hasCompletedOnboarding = defaults.bool(forKey: Key.onboarding)
         speechModel = Self.migrateSpeechModel(in: defaults)
+        cleanupEnabled = defaults.object(forKey: Key.cleanupEnabled) as? Bool ?? false
+        cleanupModel = defaults.string(forKey: Key.cleanupModel).flatMap(CleanupModelID.init(rawValue:)) ?? .qwen25_3b
+        useScreenContext = defaults.object(forKey: Key.useScreenContext) as? Bool ?? true
+        autoDiscoverVocabulary = defaults.object(forKey: Key.autoDiscoverVocabulary) as? Bool ?? true
+        autoApproveVocabulary = defaults.object(forKey: Key.autoApproveVocabulary) as? Bool ?? true
     }
 
     /// Chooses a language and remembers it as recent.

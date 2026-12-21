@@ -70,6 +70,7 @@ final class RecordingSession: ObservableObject {
         let startedAt: Date
         let inputDeviceUID: String?
         let targetAppName: String?
+        var screenContext: ScreenContext?
         var captureRestarts = 0
     }
 
@@ -78,6 +79,7 @@ final class RecordingSession: ObservableObject {
         let language: WhisperLanguage
         let duration: TimeInterval
         let targetAppName: String?
+        var screenContext: ScreenContext?
     }
 
     @Published private(set) var state: State = .idle
@@ -92,8 +94,10 @@ final class RecordingSession: ObservableObject {
     private let transcription: any RecordingSessionTranscription
     private let transcript: TranscriptBuffer
     private let logger: Logger
+    private let cleaner: (any TranscriptCleaning)?
     private var activeCapture: ActiveCapture?
     private var pendingTranscriptions: [UUID: PendingTranscription] = [:]
+    private var pendingCleanups: [UUID: Task<Void, Never>] = [:]
 
     /// A device that changes format every time it opens would otherwise restart forever.
     static let maxCaptureRestarts = 5
@@ -107,12 +111,14 @@ final class RecordingSession: ObservableObject {
         audioCapture: any RecordingSessionAudioCapture,
         transcription: any RecordingSessionTranscription,
         transcript: TranscriptBuffer,
-        logger: Logger
+        logger: Logger,
+        cleaner: (any TranscriptCleaning)? = nil
     ) {
         self.audioCapture = audioCapture
         self.transcription = transcription
         self.transcript = transcript
         self.logger = logger
+        self.cleaner = cleaner
 
         audioCapture.onConfigurationChanged = { [weak self] token in
             self?.hopToMain {
@@ -163,6 +169,20 @@ final class RecordingSession: ObservableObject {
         return activeCapture?.id == id
     }
 
+    /// Attaches an asynchronously captured screen context to an active or pending recording.
+    func setScreenContext(_ context: ScreenContext?, for id: UUID) {
+        guard let context else { return }
+        if activeCapture?.id == id {
+            activeCapture?.screenContext = context
+        } else if pendingTranscriptions[id] != nil {
+            pendingTranscriptions[id]?.screenContext = context
+        }
+    }
+
+    func isSessionAlive(_ id: UUID) -> Bool {
+        activeCapture?.id == id || pendingTranscriptions[id] != nil || pendingCleanups[id] != nil
+    }
+
     func stop() {
         guard let capture = activeCapture else { return }
         activeCapture = nil
@@ -171,7 +191,8 @@ final class RecordingSession: ObservableObject {
             id: capture.id,
             language: capture.language,
             duration: duration,
-            targetAppName: capture.targetAppName
+            targetAppName: capture.targetAppName,
+            screenContext: capture.screenContext
         )
         level.reset()
         startedAt = nil
@@ -200,12 +221,16 @@ final class RecordingSession: ObservableObject {
             return
         }
 
-        guard !pendingTranscriptions.isEmpty else { return }
+        guard !pendingTranscriptions.isEmpty || !pendingCleanups.isEmpty else { return }
         let ids = Array(pendingTranscriptions.keys)
         pendingTranscriptions.removeAll()
         for id in ids {
             transcription.cancel(id: id)
         }
+        for (_, task) in pendingCleanups {
+            task.cancel()
+        }
+        pendingCleanups.removeAll()
         transcript.reset()
         updateState()
         statusMessage = "Idle"
@@ -222,6 +247,10 @@ final class RecordingSession: ObservableObject {
             audioCapture.stop(token: capture.id) {}
         }
         pendingTranscriptions.removeAll()
+        for (_, task) in pendingCleanups {
+            task.cancel()
+        }
+        pendingCleanups.removeAll()
         transcription.cancelAll()
         transcript.reset()
         updateState()
@@ -297,7 +326,6 @@ final class RecordingSession: ObservableObject {
 
     private func finalizeStop(id: UUID, outcome: TranscriptionOutcome) {
         guard let pending = pendingTranscriptions.removeValue(forKey: id) else { return }
-        updateState()
 
         switch outcome {
         case .success(let text, let detected):
@@ -305,28 +333,43 @@ final class RecordingSession: ObservableObject {
             transcript.handle(text, isFinal: true)
             let finalized = transcript.effectiveText
             if finalized.isEmpty {
+                updateState()
                 if activeCapture == nil {
                     statusMessage = state == .finalizing ? "Transcribing..." : "No speech detected."
                 }
                 logger.append("No speech heard. Nothing pasted.", level: .warning)
                 onEnded?(.noSpeech)
-            } else {
+            } else if let cleaner, cleaner.isCleanupEnabled {
                 if activeCapture == nil {
-                    statusMessage = state == .finalizing ? "Transcribing..." : "Ready"
+                    statusMessage = "Polishing..."
                 }
-                let result = FinalTranscript(
+                let languageCode = detected ?? pending.language.whisperCode
+                let screenContext = pending.screenContext
+                let task = Task { [weak self] in
+                    let polished = await cleaner.clean(transcript: finalized, screenContext: screenContext)
+                    guard let self, !Task.isCancelled else { return }
+                    self.pendingCleanups.removeValue(forKey: id)
+                    self.updateState()
+                    self.deliverTranscript(
+                        text: polished,
+                        languageCode: languageCode,
+                        duration: pending.duration,
+                        appName: pending.targetAppName
+                    )
+                }
+                pendingCleanups[id] = task
+                updateState()
+            } else {
+                updateState()
+                deliverTranscript(
                     text: finalized,
                     languageCode: detected ?? pending.language.whisperCode,
                     duration: pending.duration,
                     appName: pending.targetAppName
                 )
-                logger.append(
-                    "Transcribed \(result.wordCount) words · \(result.languageCode ?? "auto")",
-                    level: .info
-                )
-                onEnded?(.transcript(result))
             }
         case .failure(let message):
+            updateState()
             let errorMessage = "Transcription failed: \(message)"
             if activeCapture == nil {
                 statusMessage = state == .finalizing ? "Transcribing..." : errorMessage
@@ -364,11 +407,33 @@ final class RecordingSession: ObservableObject {
         onEnded?(.interrupted)
     }
 
+    private func deliverTranscript(
+        text: String,
+        languageCode: String?,
+        duration: TimeInterval,
+        appName: String?
+    ) {
+        if activeCapture == nil {
+            statusMessage = state == .finalizing ? "Transcribing..." : "Ready"
+        }
+        let result = FinalTranscript(
+            text: text,
+            languageCode: languageCode,
+            duration: duration,
+            appName: appName
+        )
+        logger.append(
+            "Transcribed \(result.wordCount) words · \(result.languageCode ?? "auto")",
+            level: .info
+        )
+        onEnded?(.transcript(result))
+    }
+
     private func updateState() {
         let next: State
         if activeCapture != nil {
             next = .recording
-        } else if !pendingTranscriptions.isEmpty {
+        } else if !pendingTranscriptions.isEmpty || !pendingCleanups.isEmpty {
             next = .finalizing
         } else {
             next = .idle

@@ -6,6 +6,7 @@ import SwiftUI
 struct GeneralPage: View {
     let context: AppContext
     @ObservedObject private var preferences: Preferences
+    @ObservedObject private var permissions: Permissions
     @ObservedObject private var status: AppStatus
     @ObservedObject private var microphones: MicrophoneMonitor
     @ObservedObject private var level: LevelMeter
@@ -14,6 +15,7 @@ struct GeneralPage: View {
     init(context: AppContext) {
         self.context = context
         preferences = context.preferences
+        permissions = context.permissions
         status = context.status
         microphones = context.microphones
         level = context.microphones.level
@@ -85,14 +87,71 @@ struct GeneralPage: View {
                     SpectrumToggle(isOn: $preferences.showLanguageInMenuBar, label: "Show language in menu bar")
                 }
             }
+
+            SettingsSection(
+                title: "Permissions",
+                footer: "All four permissions keep dictation, pasting, and terminal/window context working smoothly. Everything stays on this Mac."
+            ) {
+                permissionRow(
+                    title: "Microphone",
+                    detail: "Required to record your voice.",
+                    status: permissions.microphone,
+                    action: { permissions.requestMicrophone() }
+                )
+                RowDivider()
+                permissionRow(
+                    title: "Input Monitoring",
+                    detail: "Required so your dictation shortcut works in every app.",
+                    status: permissions.inputMonitoring,
+                    action: { permissions.requestInputMonitoring() }
+                )
+                RowDivider()
+                permissionRow(
+                    title: "Accessibility",
+                    detail: "Required to paste into the active app and read standard window text.",
+                    status: permissions.accessibility,
+                    action: { permissions.requestAccessibility() }
+                )
+                RowDivider()
+                permissionRow(
+                    title: "Screen Recording",
+                    detail: "Needed to read terminal and GPU apps (like Alacritty) via on-device OCR for cleanup and vocabulary.",
+                    status: permissions.screenRecording,
+                    action: { permissions.requestScreenRecording() }
+                )
+            }
         }
         .onAppear {
             microphones.refresh()
             microphones.startMetering(uid: preferences.microphoneUID)
             loginItem.refresh()
+            permissions.refresh()
+            permissions.beginPolling()
         }
-        .onDisappear { microphones.stopMetering() }
+        .onDisappear {
+            microphones.stopMetering()
+            permissions.endPolling()
+        }
         .onChange(of: preferences.microphoneUID) { _, uid in microphones.startMetering(uid: uid) }
+    }
+
+    private func permissionRow(
+        title: String,
+        detail: String,
+        status: PermissionStatus,
+        action: @escaping () -> Void
+    ) -> some View {
+        SettingsRow(title: title, detail: detail) {
+            if status.isGranted {
+                Label("Allowed", systemImage: "checkmark")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.ok)
+                    .fixedSize()
+            } else {
+                Button("Allow…", action: action)
+                    .buttonStyle(.spectrum(.primary))
+            }
+        }
     }
 
     private var permissionIssue: AppIssue? {
@@ -295,7 +354,6 @@ struct LanguagePage: View {
     let context: AppContext
     @ObservedObject private var preferences: Preferences
     @ObservedObject private var models: SpeechModelLibrary
-    @FocusState private var vocabularyFocused: Bool
 
     init(context: AppContext) {
         self.context = context
@@ -333,41 +391,6 @@ struct LanguagePage: View {
             }
             .disabled(model.isEnglishOnly)
             .opacity(model.isEnglishOnly ? 0.5 : 1)
-
-            GroupLabel(title: "Vocabulary")
-            SettingsGroup {
-                VStack(alignment: .leading, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Words to spell your way").font(.system(size: 13, weight: .medium))
-                        Text(model.supportsVocabulary
-                             ? "Names, products and jargon, separated by commas. These are hints to the model, not guarantees."
-                             : "\(model.shortName) doesn’t use vocabulary hints. Your words are kept for Whisper models.")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(Theme.secondary)
-                    }
-                    TextEditor(text: $preferences.vocabulary)
-                        .font(.system(size: 13))
-                        .scrollContentBackground(.hidden)
-                        .focused($vocabularyFocused)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 6)
-                        .frame(height: 64)
-                        .fieldBackground(focused: vocabularyFocused)
-                        .disabled(!model.supportsVocabulary)
-                        .opacity(model.supportsVocabulary ? 1 : 0.5)
-                        .accessibilityLabel("Vocabulary")
-                    HStack {
-                        let count = preferences.vocabularyWords.count
-                        Text(count == 1 ? "1 word" : "\(count) words")
-                        Spacer()
-                        Text("Long lists can reduce accuracy")
-                    }
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(Theme.tertiary)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-            }
         }
     }
 
@@ -643,25 +666,95 @@ private struct HistoryRow: View {
 struct ModelPage: View {
     let context: AppContext
     @ObservedObject private var models: SpeechModelLibrary
+    @ObservedObject private var preferences: Preferences
     @State private var confirmDelete: SpeechModelID?
+    @State private var showCompare = false
+    @State private var showOtherModels = false
 
     init(context: AppContext) {
         self.context = context
         models = context.models
+        preferences = context.preferences
+        _showOtherModels = State(initialValue: context.models.activeID != SpeechModelID.recommended)
+    }
+
+    private var recommendedModel: SpeechModelID { SpeechModelID.recommended }
+
+    private var otherModels: [SpeechModelID] {
+        // Put faster turbo first, then large-v3.
+        SpeechModelID.available
+            .filter { $0 != recommendedModel }
+            .sorted { $0.secondsPerMinute < $1.secondsPerMinute }
     }
 
     var body: some View {
         SettingsPageBody {
-            SettingsGroup {
-                ModelColumnsHeader(trailingWidth: ModelListRow.trailingWidth)
-                    .padding(.horizontal, 14)
-                    .padding(.top, 10)
-                ForEach(Array(SpeechModelID.available.enumerated()), id: \.element) { index, id in
-                    if index > 0 { RowDivider() }
-                    ModelListRow(setup: models.setup(for: id), models: models) { confirmDelete = id }
+            RecommendedSetupCard(context: context)
+            SettingsSection(
+                title: "Speech recognition",
+                trailing: {
+                    Button {
+                        showCompare.toggle()
+                    } label: {
+                        Label("Compare", systemImage: "info.circle")
+                            .labelStyle(.titleAndIcon)
+                            .foregroundStyle(Theme.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .popover(isPresented: $showCompare, arrowEdge: .bottom) {
+                        ModelComparePopover(models: models)
+                    }
+                }
+            ) {
+                ModelListRow(
+                    setup: models.setup(for: recommendedModel),
+                    models: models,
+                    cleanupEnabled: preferences.cleanupEnabled,
+                    featured: true
+                ) { confirmDelete = recommendedModel }
+
+                if !otherModels.isEmpty {
+                    RowDivider()
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            showOtherModels.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: showOtherModels ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Theme.tertiary)
+                                .frame(width: 12)
+                            Text("Other models (\(otherModels.count))")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(Theme.secondary)
+                            Spacer()
+                            if !showOtherModels {
+                                Text("100 languages · Whisper")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(Theme.tertiary)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if showOtherModels {
+                        ForEach(otherModels) { id in
+                            RowDivider()
+                            ModelListRow(
+                                setup: models.setup(for: id),
+                                models: models,
+                                cleanupEnabled: preferences.cleanupEnabled,
+                                featured: false
+                            ) { confirmDelete = id }
+                        }
+                    }
                 }
             }
-            ModelListFootnote().padding(.horizontal, 4)
+            TranscriptCleanupSection(context: context)
         }
         .alert(
             "Delete \(confirmDelete?.shortName ?? "")?",
@@ -680,12 +773,14 @@ struct ModelPage: View {
     }
 }
 
-/// A model with its numbers, one action for its state, and the rest in a menu.
+/// One speech model: icon, short name, recommendation tag, plain blurb, size, and one action.
 private struct ModelListRow: View {
-    static let trailingWidth: CGFloat = 118
+    static let trailingWidth: CGFloat = 112
 
     @ObservedObject var setup: WhisperModelSetup
     @ObservedObject var models: SpeechModelLibrary
+    let cleanupEnabled: Bool
+    var featured: Bool = false
     let onDelete: () -> Void
 
     private var model: SpeechModelID { setup.modelID }
@@ -695,16 +790,43 @@ private struct ModelListRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            ModelSummaryRow(model: model, size: setup.totalBytes, trailingWidth: Self.trailingWidth) {
+            HStack(alignment: .center, spacing: 12) {
+                ModelIcon(model: model, size: featured ? 40 : 32)
+                VStack(alignment: .leading, spacing: featured ? 3 : 2) {
+                    HStack(spacing: 6) {
+                        Text(model.shortName)
+                            .font(.system(size: featured ? 14 : 13, weight: .semibold))
+                            .lineLimit(1)
+                        if model == .recommended {
+                            Tag(title: "Recommended", color: Theme.accent)
+                        }
+                    }
+                    Text(model.blurb)
+                        .font(.system(size: featured ? 12 : 11.5))
+                        .foregroundStyle(Theme.secondary)
+                        .lineLimit(1)
+                    if !model.supportsVocabulary && !cleanupEnabled {
+                        Text("Turn on cleanup below for commas and your vocabulary.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Theme.tertiary)
+                    }
+                }
+                Spacer(minLength: 8)
+                if let bytes = setup.totalBytes {
+                    Text(Format.bytes(bytes))
+                        .font(.system(size: 11.5).monospacedDigit())
+                        .foregroundStyle(Theme.tertiary)
+                }
                 HStack(spacing: 6) {
                     action
                     menu
                 }
+                .frame(width: Self.trailingWidth, height: 24, alignment: .trailing)
             }
-            status.padding(.leading, 46)
+            status.padding(.leading, featured ? 52 : 44)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.vertical, featured ? 14 : 11)
     }
 
     @ViewBuilder
@@ -830,6 +952,7 @@ struct AboutPage: View {
                         permission("Microphone", permissions.microphone, .microphone)
                         permission("Input Monitoring", permissions.inputMonitoring, .inputMonitoring)
                         permission("Accessibility", permissions.accessibility, .accessibility)
+                        permission("Screen Recording", permissions.screenRecording, .screenRecording)
                     }
                 }
             }
@@ -860,6 +983,7 @@ struct AboutPage: View {
             case .microphone: permissions.requestMicrophone()
             case .inputMonitoring: permissions.requestInputMonitoring()
             case .accessibility: permissions.requestAccessibility()
+            case .screenRecording: permissions.requestScreenRecording()
             case .storage: SystemSettings.open(pane)
             }
         } label: {

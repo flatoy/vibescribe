@@ -76,6 +76,7 @@ enum SystemSettings {
         case microphone = "Privacy_Microphone"
         case inputMonitoring = "Privacy_ListenEvent"
         case accessibility = "Privacy_Accessibility"
+        case screenRecording = "Privacy_ScreenCapture"
         case storage = "storage"
     }
 

@@ -12,6 +12,11 @@ let package = Package(
         .package(url: "https://github.com/argmaxinc/argmax-oss-swift.git", exact: "1.1.0"),
     ],
     targets: [
+        .binaryTarget(
+            name: "llama-cpp",
+            url: "https://github.com/ggml-org/llama.cpp/releases/download/b12977/llama-b12977-xcframework.zip",
+            checksum: "d67f2446d7ba353cd7145f4fc5ff36f1b92698334ee1fefed81de4bacfbad322"
+        ),
         .target(
             name: "VibeScribeAudioTrap",
             publicHeadersPath: "include"
@@ -20,6 +25,7 @@ let package = Package(
             name: "VibeScribeCore",
             dependencies: [
                 "VibeScribeAudioTrap",
+                "llama-cpp",
                 .product(name: "WhisperKit", package: "argmax-oss-swift"),
             ]
         ),

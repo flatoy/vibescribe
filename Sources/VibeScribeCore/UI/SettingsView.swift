@@ -4,6 +4,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     case general
     case shortcut
     case language
+    case vocabulary
     case history
     case model
     case about
@@ -15,8 +16,9 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .general: return "General"
         case .shortcut: return "Shortcut"
         case .language: return "Language"
+        case .vocabulary: return "Vocabulary"
         case .history: return "History"
-        case .model: return "Speech model"
+        case .model: return "Models"
         case .about: return "About & diagnostics"
         }
     }
@@ -26,6 +28,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .general: return "gearshape"
         case .shortcut: return "keyboard"
         case .language: return "globe"
+        case .vocabulary: return "text.book.closed"
         case .history: return "clock"
         case .model: return "cube"
         case .about: return "doc.text"
@@ -82,6 +85,7 @@ struct SettingsView: View {
         case .general: GeneralPage(context: context)
         case .shortcut: ShortcutPage(context: context)
         case .language: LanguagePage(context: context)
+        case .vocabulary: VocabularyPage(context: context)
         case .history: HistoryPage(context: context)
         case .model: ModelPage(context: context)
         case .about: AboutPage(context: context)

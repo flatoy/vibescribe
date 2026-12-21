@@ -14,6 +14,18 @@ enum SpeechModelID: String, CaseIterable, Identifiable, Sendable {
         return allCases.filter { $0 != .barkPlus }
     }
 
+    static var recommended: SpeechModelID {
+        available.contains(.barkPlus) ? .barkPlus : .largeV3Turbo
+    }
+
+    var blurb: String {
+        switch self {
+        case .barkPlus: return "Fastest and most accurate. English only."
+        case .largeV3Turbo: return "Understands 100 languages."
+        case .largeV3: return "100 languages. A little more accurate, much slower."
+        }
+    }
+
     var name: String {
         switch self {
         case .largeV3: return "Whisper large-v3"

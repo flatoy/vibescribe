@@ -39,7 +39,8 @@ enum Theme {
     /// Sidebar icon tiles, in page order.
     static let pageColors: [Color] = [
         Color(hex: 0x5E5E66), Color(hex: 0x5B7FD6), Color(hex: 0x8A73D8),
-        Color(hex: 0xC06FA6), Color(hex: 0xD98972), Color(hex: 0x4A4A50),
+        Color(hex: 0x6EC6EA), Color(hex: 0xC06FA6), Color(hex: 0xD98972),
+        Color(hex: 0x4A4A50),
     ]
 
     static var spectrumGradient: LinearGradient {

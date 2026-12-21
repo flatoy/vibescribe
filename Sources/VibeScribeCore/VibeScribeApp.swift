@@ -16,6 +16,8 @@ public final class VibeScribeApp: NSObject, NSApplicationDelegate {
     private var permissions: Permissions!
     private var logger: Logger!
     private var models: SpeechModelLibrary!
+    private var vocabulary: VocabularyStore!
+    private var cleanup: LocalLLMManager!
     private var history: TranscriptHistory!
     private var recordingSession: RecordingSession!
     private var whisperKitClient: WhisperKitClient!
@@ -44,8 +46,17 @@ public final class VibeScribeApp: NSObject, NSApplicationDelegate {
         preferences = Preferences()
         permissions = Permissions()
         let client = WhisperKitClient()
-        client.setVocabulary(preferences.vocabulary)
         whisperKitClient = client
+        vocabulary = VocabularyStore(
+            fileURL: VocabularyStore.defaultURL(),
+            initialManualTerms: preferences.vocabularyWords
+        )
+        client.setVocabulary(vocabulary.effectivePromptString)
+        vocabulary.onEffectiveTermsChanged = { [weak self] _ in
+            guard let self else { return }
+            self.whisperKitClient.setVocabulary(self.vocabulary.effectivePromptString)
+        }
+        cleanup = LocalLLMManager(preferences: preferences, vocabulary: vocabulary, logger: logger)
         models = SpeechModelLibrary(preferences: preferences, logger: logger, client: client)
         history = TranscriptHistory(fileURL: TranscriptHistory.defaultURL())
         history.prune(retention: preferences.historyRetention)
@@ -53,7 +64,8 @@ public final class VibeScribeApp: NSObject, NSApplicationDelegate {
             audioCapture: AudioCaptureController(),
             transcription: client,
             transcript: TranscriptBuffer(),
-            logger: logger
+            logger: logger,
+            cleaner: cleanup
         )
         let status = AppStatus(
             session: recordingSession,
@@ -66,6 +78,8 @@ public final class VibeScribeApp: NSObject, NSApplicationDelegate {
             preferences: preferences,
             permissions: permissions,
             models: models,
+            vocabulary: vocabulary,
+            cleanup: cleanup,
             history: history,
             logger: logger,
             status: status,
@@ -87,7 +101,7 @@ public final class VibeScribeApp: NSObject, NSApplicationDelegate {
             switch pane {
             case .inputMonitoring: self?.permissionHelper.show(.inputMonitoring)
             case .accessibility: self?.permissionHelper.show(.accessibility)
-            case .microphone, .storage: break
+            case .microphone, .screenRecording, .storage: break
             }
         }
         settingsWindowController.onVisibilityChanged = { [weak self] in self?.updateActivationPolicy() }
@@ -166,6 +180,7 @@ public final class VibeScribeApp: NSObject, NSApplicationDelegate {
         if preferences.hasCompletedOnboarding || WhisperModelLocator.isComplete(models.active.modelFolder, for: models.activeID) {
             models.start()
         }
+        cleanup.startIfEnabled()
         if !preferences.hasCompletedOnboarding {
             onboardingWindowController.show()
         }
@@ -201,10 +216,11 @@ public final class VibeScribeApp: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
 
-        preferences.$vocabulary
-            .removeDuplicates()
-            .debounce(for: .milliseconds(400), scheduler: RunLoop.main)
-            .sink { [weak self] words in self?.whisperKitClient.setVocabulary(words) }
+        Publishers.CombineLatest(preferences.$cleanupEnabled, preferences.$cleanupModel)
+            .dropFirst()
+            .sink { [weak self] _, _ in
+                self?.cleanup.syncWithPreferences()
+            }
             .store(in: &cancellables)
 
         preferences.$historyRetention
@@ -362,6 +378,25 @@ public final class VibeScribeApp: NSObject, NSApplicationDelegate {
         ) {
             if preferences.playSounds { Sounds.play(.start) }
             overlay.showListening(handsFree: false)
+
+            let sessionID = recordingSession.sessionStartID
+            let shouldCapture = (preferences.cleanupEnabled && preferences.useScreenContext)
+                || preferences.autoDiscoverVocabulary
+            if shouldCapture {
+                let targetApp = frontmost
+                Task { [weak self] in
+                    guard let screenContext = await ScreenContextReader.capture(targetApp: targetApp),
+                          let self,
+                          self.recordingSession.isSessionAlive(sessionID) else { return }
+                    self.recordingSession.setScreenContext(screenContext, for: sessionID)
+                    if self.preferences.autoDiscoverVocabulary {
+                        self.vocabulary.observe(
+                            context: screenContext,
+                            autoApprove: self.preferences.autoApproveVocabulary
+                        )
+                    }
+                }
+            }
         } else {
             hotkeyCoordinator.reset()
         }

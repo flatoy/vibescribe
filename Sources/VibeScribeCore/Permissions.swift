@@ -16,11 +16,13 @@ final class Permissions: ObservableObject {
     @Published private(set) var microphone: PermissionStatus = .notDetermined
     @Published private(set) var inputMonitoring: PermissionStatus = .notDetermined
     @Published private(set) var accessibility: PermissionStatus = .notDetermined
+    @Published private(set) var screenRecording: PermissionStatus = .notDetermined
 
     private var pollTimer: Timer?
     private var pollClients = 0
     private var askedInputMonitoring = false
     private var askedAccessibility = false
+    private var askedScreenRecording = false
     private var accessibilityObserver: NSObjectProtocol?
 
     init() {
@@ -45,6 +47,8 @@ final class Permissions: ObservableObject {
         if input != inputMonitoring { inputMonitoring = input }
         let ax: PermissionStatus = PasteAccess.isGranted ? .authorized : .denied
         if ax != accessibility { accessibility = ax }
+        let screen: PermissionStatus = CGPreflightScreenCaptureAccess() ? .authorized : .denied
+        if screen != screenRecording { screenRecording = screen }
     }
 
     /// Lightweight microphone-only check for the recording hot path, avoiding Accessibility/TCC IPC.
@@ -109,11 +113,28 @@ final class Permissions: ObservableObject {
         refresh()
     }
 
+    func requestScreenRecording() {
+        if askedScreenRecording {
+            SystemSettings.open(.screenRecording)
+        } else {
+            askedScreenRecording = true
+            SystemSettings.didOpen?(.screenRecording)
+            _ = CGRequestScreenCaptureAccess()
+        }
+        refresh()
+    }
+
     /// For previews and README screenshots.
-    func simulate(microphone: PermissionStatus, inputMonitoring: PermissionStatus, accessibility: PermissionStatus) {
+    func simulate(
+        microphone: PermissionStatus,
+        inputMonitoring: PermissionStatus,
+        accessibility: PermissionStatus,
+        screenRecording: PermissionStatus = .authorized
+    ) {
         self.microphone = microphone
         self.inputMonitoring = inputMonitoring
         self.accessibility = accessibility
+        self.screenRecording = screenRecording
     }
 }
 

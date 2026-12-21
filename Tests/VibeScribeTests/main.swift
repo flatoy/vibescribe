@@ -64,6 +64,14 @@ func main() async {
     print("Bark")
     runBarkTests(harness)
 
+    print("Cleanup & Vocabulary")
+    await runCleanupAndVocabularyTests(harness)
+
+    if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--cleanup-smoke" {
+        await runCleanupLiveSmoke(modelPath: CommandLine.arguments[2])
+        return
+    }
+
     if CommandLine.arguments.count == 2, CommandLine.arguments[1] == "--download-smoke" {
         print("Remote model download")
         await runRemoteModelDownloadSmoke(harness)

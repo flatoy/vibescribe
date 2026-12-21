@@ -4,7 +4,7 @@ import struct os.OSAllocatedUnfairLock
 @testable import VibeScribeCore
 
 @MainActor
-private final class FakeAudioCapture: RecordingSessionAudioCapture {
+final class FakeAudioCapture: RecordingSessionAudioCapture {
     var onConfigurationChanged: (@Sendable (UUID) -> Void)?
     var onBuffer: (@Sendable (AVAudioPCMBuffer) -> Void)?
     var inputDeviceUID: String?
@@ -68,7 +68,7 @@ private final class FakeAudioCapture: RecordingSessionAudioCapture {
     }
 }
 
-private final class FakeTranscription: RecordingSessionTranscription, @unchecked Sendable {
+final class FakeTranscription: RecordingSessionTranscription, @unchecked Sendable {
     var startError: Error?
     var startCalls = 0
     var sendCalls = 0

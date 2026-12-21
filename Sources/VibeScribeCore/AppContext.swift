@@ -7,6 +7,8 @@ final class AppContext {
     let preferences: Preferences
     let permissions: Permissions
     let models: SpeechModelLibrary
+    let vocabulary: VocabularyStore
+    let cleanup: LocalLLMManager
     let history: TranscriptHistory
     let logger: Logger
     let status: AppStatus
@@ -24,6 +26,8 @@ final class AppContext {
         preferences: Preferences,
         permissions: Permissions,
         models: SpeechModelLibrary,
+        vocabulary: VocabularyStore? = nil,
+        cleanup: LocalLLMManager? = nil,
         history: TranscriptHistory,
         logger: Logger,
         status: AppStatus,
@@ -32,9 +36,20 @@ final class AppContext {
         recorder: HotkeyRecorder,
         output: TextOutput
     ) {
+        let vocabStore = vocabulary ?? VocabularyStore(
+            fileURL: VocabularyStore.defaultURL(),
+            initialManualTerms: preferences.vocabularyWords
+        )
+        let llmManager = cleanup ?? LocalLLMManager(
+            preferences: preferences,
+            vocabulary: vocabStore,
+            logger: logger
+        )
         self.preferences = preferences
         self.permissions = permissions
         self.models = models
+        self.vocabulary = vocabStore
+        self.cleanup = llmManager
         self.history = history
         self.logger = logger
         self.status = status
@@ -55,6 +70,7 @@ final class AppContext {
             "Microphone: \(permissions.microphone.rawValue)",
             "Input Monitoring: \(permissions.inputMonitoring.rawValue)",
             "Accessibility: \(permissions.accessibility.rawValue)",
+            "Screen Recording: \(permissions.screenRecording.rawValue)",
             "Shortcut: \(preferences.pushToTalkHotkey.displayName) · \(preferences.triggerMode.title)",
             "Language: \(preferences.language.displayName)",
             "Send text to: \(preferences.outputMode.title)",
